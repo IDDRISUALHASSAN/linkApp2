@@ -1,10 +1,8 @@
 const User = require("../model/user");
 const Notification = require("../model/notification");
-const { sendExpoNotification, Expo } = require("../notificationHelper");
+const { getFcmTokens, sendFcmNotification } = require("../notificationHelper");
 
-const buildNotificationTitle = (senderName) => {
-  return senderName || "Someone";
-};
+const buildNotificationTitle = (senderName) => senderName || "Someone";
 
 const buildNotificationBody = (type, text) => {
   switch (type) {
@@ -22,7 +20,7 @@ const buildNotificationBody = (type, text) => {
     case "follow":
       return "started following you";
     default:
-      return "";
+      return "You have a new notification";
   }
 };
 
@@ -38,15 +36,7 @@ const emitSocketNotification = (io, userId, payload) => {
   io.to(String(userId)).emit("notification", payload);
 };
 
-const collectRecipientPushTokens = async (user) => {
-  if (!user) return [];
-  const tokens = [
-    ...new Set(
-      [(user.expoPushToken || ""), ...(user.expoPushTokens || [])].filter(Boolean),
-    ),
-  ];
-  return tokens.filter((t) => Expo.isExpoPushToken(t));
-};
+const collectRecipientPushTokens = (user) => getFcmTokens(user);
 
 const isNotificationAllowed = (recipient, type) => {
   const prefs = recipient?.notificationPrefs || {};
@@ -65,25 +55,28 @@ const createAndSendNotification = async ({
   commentId,
   text,
 }) => {
-  if (!recipientId || !senderId || recipientId.toString() === senderId.toString())
+  if (!recipientId || !senderId || recipientId.toString() === senderId.toString()) {
     return null;
+  }
 
   const [recipient, sender] = await Promise.all([
-    User.findById(recipientId).select("notificationPrefs expoPushToken expoPushTokens blockedUsers").lean(),
+    User.findById(recipientId)
+      .select("notificationPrefs fcmToken fcmTokens blockedUsers")
+      .lean(),
     User.findById(senderId).select("name profilePic blockedUsers").lean(),
   ]);
   if (!recipient || !sender) return null;
 
-  const recipientBlocked = (recipient.blockedUsers || []).some((id) => String(id) === String(senderId));
-  const senderBlocked = (sender.blockedUsers || []).some((id) => String(id) === String(recipientId));
+  const recipientBlocked = (recipient.blockedUsers || []).some(
+    (id) => String(id) === String(senderId),
+  );
+  const senderBlocked = (sender.blockedUsers || []).some(
+    (id) => String(id) === String(recipientId),
+  );
   if (recipientBlocked || senderBlocked) return null;
   if (!isNotificationAllowed(recipient, type)) return null;
 
-  const dupCheck = {
-    recipient: recipientId,
-    sender: senderId,
-    type,
-  };
+  const dupCheck = { recipient: recipientId, sender: senderId, type };
   if (videoId) dupCheck.video = videoId;
   if (commentId) dupCheck.comment = commentId;
 
@@ -110,21 +103,25 @@ const createAndSendNotification = async ({
     sender: populated.sender,
     video: populated.video,
     comment: populated.comment,
+    read: populated.read,
     createdAt: populated.createdAt,
   });
 
   const tokens = collectRecipientPushTokens(recipient);
   if (tokens.length > 0) {
-    const title = buildNotificationTitle(sender?.name);
-    const body = buildNotificationBody(type, text);
-    const data = {
-      type,
-      userId: senderId?.toString(),
-      videoId: videoId?.toString(),
-      commentId: commentId?.toString(),
-    };
-    const result = await sendExpoNotification(tokens, title, body, data);
-    console.log(`[Push] ${type} notification to ${recipientId}:`, result?.delivery || result);
+    const result = await sendFcmNotification(
+      tokens,
+      buildNotificationTitle(sender.name),
+      buildNotificationBody(type, text),
+      {
+        type,
+        userId: senderId?.toString(),
+        videoId: videoId?.toString(),
+        commentId: commentId?.toString(),
+      },
+      { userId: recipientId },
+    );
+    console.log(`[Push] ${type} notification to ${recipientId}:`, result.delivery);
   }
 
   return notification;
@@ -132,8 +129,12 @@ const createAndSendNotification = async ({
 
 const removeRelatedNotifications = async (videoIds = [], commentIds = []) => {
   const or = [];
-  if (Array.isArray(videoIds) && videoIds.length) or.push({ video: { $in: videoIds } });
-  if (Array.isArray(commentIds) && commentIds.length) or.push({ comment: { $in: commentIds } });
+  if (Array.isArray(videoIds) && videoIds.length) {
+    or.push({ video: { $in: videoIds } });
+  }
+  if (Array.isArray(commentIds) && commentIds.length) {
+    or.push({ comment: { $in: commentIds } });
+  }
   if (!or.length) return;
   await Notification.deleteMany({ $or: or });
 };

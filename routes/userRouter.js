@@ -1,4 +1,4 @@
-﻿const express = require("express");
+const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const User = require("../model/user");
@@ -16,13 +16,18 @@ const {
 } = require("../services/mnotifyOtp");
 const message = require("../model/message");
 const { time } = require("console");
-const { sendExpoNotification, Expo } = require("../notificationHelper");
+const {
+  clearFcmToken,
+  getFcmTokens,
+  sendFcmNotification,
+} = require("../notificationHelper");
 
 let pendingUsers = {};
 const router = express.Router();
 const signupOtpLimiter = rateLimit(60 * 1000, 5);
 const passwordResetOtpLimiter = rateLimit(60 * 1000, 3);
 const passwordResetVerifyLimiter = rateLimit(60 * 1000, 5);
+const pushTokenLimiter = rateLimit(60 * 1000, 30);
 
 const sendSignupOtp = async (user) => {
   const allowed = await User.reserveOtpRequest(user._id);
@@ -915,30 +920,29 @@ router.post(
         activeChats[to] === from;
 
       if (!recipientIsViewingChat) {
-        const receiver = await User.findOne({ PhoneNumber: to }).select(
-          "expoPushToken expoPushTokens",
-        );
-        const pushTokens = receiver
-          ? [
-              ...new Set(
-                [
-                  ...(receiver.expoPushTokens || []),
-                  receiver.expoPushToken,
-                ].filter(Boolean),
-              ),
-            ]
-          : [];
-        if (pushTokens.length > 0) {
-          console.log(`[File] Sending push notification to ${to}`);
-          const expoResponse = await sendExpoNotification(
-            pushTokens,
-            "New file",
-            `${from} sent you a file`,
-            { type: "file_message", from, to, senderId: from },
+        try {
+          const receiver = await User.findOne({ PhoneNumber: to }).select(
+            "_id fcmToken fcmTokens notificationPrefs",
           );
-          console.log(`[File] Push result for ${to}:`, expoResponse);
-        } else {
-          console.log(`[File] No push token stored for ${to} â€” push skipped`);
+          const pushTokens = getFcmTokens(receiver);
+          const prefs = receiver?.notificationPrefs || {};
+          if (prefs.all === false || prefs.messages === false) {
+            console.log(`[File] Push disabled by preferences for ${to}`);
+          } else if (pushTokens.length > 0) {
+            console.log(`[File] Sending push notification to ${to}`);
+            const fcmResponse = await sendFcmNotification(
+              pushTokens,
+              "New file",
+              "You received a new file",
+              { type: "file_message", from, to, senderId: from },
+              { userId: receiver._id },
+            );
+            console.log(`[File] Push result for ${to}:`, fcmResponse);
+          } else {
+            console.log(`[File] No FCM token stored for ${to} â€” push skipped`);
+          }
+        } catch (pushError) {
+          console.error(`[File] Push failed for ${to}:`, pushError.message || pushError);
         }
       } else {
         console.log(
@@ -1143,74 +1147,71 @@ router.get("/", (req, res) => {
   res.send(" LinkApp backend is live and ready!");
 });
 
-// notification token save route
-// Uses PhoneNumber (not JWT auth) so tokens can be registered even before
-// the JWT is available in AsyncStorage, e.g. on first app open.
-router.post("/save-token", async (req, res) => {
+const getFcmTokenFromBody = (body = {}) => {
+  const token = body.fcmToken || body.token;
+  return typeof token === "string" ? token.trim() : "";
+};
+
+const registerFcmToken = async (req, res) => {
   try {
-    const { phoneNumber, expoPushToken } = req.body;
-
-    if (!phoneNumber || !expoPushToken) {
+    const token = getFcmTokenFromBody(req.body);
+    if (!token || token.length > 4096) {
       return res.status(400).json({
         success: false,
-        message: "Phone number and expo token are required",
+        message: "A valid FCM token is required",
       });
     }
 
-    const normalizedPhone = normalizePhoneNumber(phoneNumber);
-    if (!normalizedPhone) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid phone number format",
-      });
-    }
-
-    const normalizedToken = expoPushToken.trim();
-    if (!Expo.isExpoPushToken(normalizedToken)) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Invalid Expo push token" });
-    }
-
-    const user = await User.findOne({ PhoneNumber: normalizedPhone });
-    if (!user) {
-      console.warn(`[Token] No user found for PhoneNumber: ${normalizedPhone}`);
+    const result = await User.updateOne(
+      { _id: req.userId },
+      {
+        $set: { fcmToken: token },
+        $addToSet: { fcmTokens: token },
+      },
+    );
+    if (result.matchedCount !== 1) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
-    await User.updateOne(
-      { PhoneNumber: normalizedPhone },
-      {
-        $set: { expoPushToken: normalizedToken },
-        $addToSet: { expoPushTokens: normalizedToken },
-      },
-    );
-    console.log(`[Token] Push token saved for ${phoneNumber}`);
+    res.json({ success: true, message: "FCM token saved" });
+  } catch (error) {
+    console.error("Register FCM token error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+};
 
-    res.json({ success: true, message: "Expo token saved" });
-  } catch (err) {
-    console.log(err);
-    res.status(500).json({ success: false, error: err.message });
+// Canonical device-token registration. Account ownership comes from JWT.
+router.post("/push-token", authMiddleware, pushTokenLimiter, registerFcmToken);
+
+// Authenticated compatibility alias for clients migrating from /save-token.
+router.post("/save-token", authMiddleware, pushTokenLimiter, registerFcmToken);
+
+router.delete("/push-token", authMiddleware, pushTokenLimiter, async (req, res) => {
+  try {
+    const token = getFcmTokenFromBody(req.body);
+    if (!token) {
+      return res.status(400).json({ success: false, message: "FCM token is required" });
+    }
+
+    await clearFcmToken(token, req.userId);
+    res.json({ success: true, message: "FCM token removed" });
+  } catch (error) {
+    console.error("Remove FCM token error:", error);
+    res.status(500).json({ success: false, message: "Server error" });
   }
 });
 
-// send push notification
-router.post("/send-notification", authMiddleware, async (req, res) => {
+// Send a test push only to a token owned by the authenticated user.
+router.post("/send-notification", authMiddleware, pushTokenLimiter, async (req, res) => {
   try {
-    const { token, title, body, data } = req.body;
-
+    const { title, body, data } = req.body || {};
+    const token = getFcmTokenFromBody(req.body);
     if (!token) {
-      return res
-        .status(400)
-        .json({ success: false, message: "Expo token is required" });
+      return res.status(400).json({ success: false, message: "FCM token is required" });
     }
 
-    const user = await User.findById(req.userId).select(
-      "expoPushToken expoPushTokens",
-    );
-    const registeredTokens = user
-      ? [...(user.expoPushTokens || []), user.expoPushToken].filter(Boolean)
-      : [];
+    const user = await User.findById(req.userId).select("fcmToken fcmTokens").lean();
+    const registeredTokens = getFcmTokens(user);
     if (!registeredTokens.includes(token)) {
       return res.status(403).json({
         success: false,
@@ -1218,24 +1219,26 @@ router.post("/send-notification", authMiddleware, async (req, res) => {
       });
     }
 
-    const result = await sendExpoNotification(
+    const result = await sendFcmNotification(
       token,
       title || "New notification",
       body || "You have a new notification",
       data || {},
+      { userId: req.userId },
     );
 
     if (!result.success) {
-      return res.status(400).json({
+      return res.status(502).json({
         success: false,
         message: result.reason || "Push notification failed",
+        result,
       });
     }
 
     res.json({ success: true, result });
   } catch (error) {
     console.error("Send notification error:", error);
-    res.status(500).json({ success: false, message: error.message });
+    res.status(500).json({ success: false, message: "Server error" });
   }
 });
 

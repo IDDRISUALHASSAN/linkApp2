@@ -1,156 +1,141 @@
-const { Expo } = require("expo-server-sdk");
 const User = require("./model/user");
+const { getFirebaseMessaging } = require("./config/firebaseAdmin");
 
-const expo = new Expo();
+const FCM_BATCH_SIZE = 500;
+const INVALID_TOKEN_CODES = new Set([
+  "messaging/registration-token-not-registered",
+  "messaging/invalid-registration-token",
+]);
+
+const normalizeTokens = (tokens) => [
+  ...new Set(
+    (Array.isArray(tokens) ? tokens : [tokens])
+      .filter((token) => typeof token === "string")
+      .map((token) => token.trim())
+      .filter(Boolean),
+  ),
+];
+
+const getFcmTokens = (user) =>
+  normalizeTokens([...(user?.fcmTokens || []), user?.fcmToken]);
+
+const clearFcmToken = async (token, userId) => {
+  if (!token) return;
+  const scope = userId ? { _id: userId } : {};
+  await User.updateOne(
+    { ...scope, fcmTokens: token },
+    { $pull: { fcmTokens: token } },
+  );
+  await User.updateOne(
+    { ...scope, fcmToken: token },
+    { $set: { fcmToken: "" } },
+  );
+};
+
+const toFcmData = (data) => {
+  if (!data || typeof data !== "object") return {};
+  return Object.fromEntries(
+    Object.entries(data)
+      .filter(([, value]) => value !== undefined && value !== null)
+      .map(([key, value]) => [key, typeof value === "string" ? value : String(value)]),
+  );
+};
+
+const isInvalidTokenError = (code) => INVALID_TOKEN_CODES.has(code);
 
 /**
- * Sends an Expo push notification and inspects every returned ticket
- * for success or error status. Invalid / unregistered tokens are
- * automatically cleared from the corresponding user document.
- *
- * @param {string} token        - Expo push token
- * @param {string} title        - Notification title
- * @param {string} body         - Notification body
- * @param {object} data         - Extra data payload (optional)
- * @returns {Promise<{success:boolean, reason?:string, tickets?:Array}>}
+ * Sends an FCM notification to one or more registration tokens.
+ * Provider failures are returned as a result so notification producers do not
+ * fail an already-completed user action.
  */
-const RECEIPT_CHECK_DELAY_MS = 15 * 60 * 1000;
-
-const clearPushToken = async (token) => {
-  await User.updateMany(
-    { expoPushTokens: token },
-    { $pull: { expoPushTokens: token } },
-  );
-  await User.updateMany(
-    { expoPushToken: token },
-    { $set: { expoPushToken: "" } },
-  );
-};
-
-const checkPushReceipts = async (ticketTokens) => {
-  const receiptTokenMap = new Map(
-    ticketTokens.map(({ id, token }) => [id, token]),
-  );
-  const receiptIds = ticketTokens.map(({ id }) => id);
-  let checked = 0;
-  let pending = 0;
-  let errors = 0;
-
-  for (const chunk of expo.chunkPushNotificationReceiptIds(receiptIds)) {
-    const receipts = await expo.getPushNotificationReceiptsAsync(chunk);
-    for (const [receiptId, receipt] of Object.entries(receipts)) {
-      checked += 1;
-      if (receipt.status === "ok") continue;
-
-      errors += 1;
-      const errorCode = receipt.details?.error || "receipt_error";
-      console.warn(`[Push] Expo receipt error: ${errorCode}`);
-      if (errorCode === "DeviceNotRegistered") {
-        const token = receiptTokenMap.get(receiptId);
-        if (token) await clearPushToken(token);
-      }
-    }
-  }
-
-  pending = receiptIds.length - checked;
-  console.log(
-    `[Push] Receipt check complete: provider accepted=${checked - errors}, errors=${errors}, pending=${pending}`,
-  );
-};
-
-const scheduleReceiptCheck = (ticketTokens) => {
-  const timer = setTimeout(() => {
-    checkPushReceipts(ticketTokens).catch((error) => {
-      console.error("[Push] Receipt check failed:", error.message || error);
-    });
-  }, RECEIPT_CHECK_DELAY_MS);
-  timer.unref?.();
-};
-
-const sendExpoNotification = async (tokens, title, body, data = {}) => {
-  const tokenList = [
-    ...new Set(
-      (Array.isArray(tokens) ? tokens : [tokens])
-        .filter((token) => typeof token === "string")
-        .map((token) => token.trim())
-        .filter(Boolean),
-    ),
-  ];
-
+const sendFcmNotification = async (tokens, title, body, data = {}, options = {}) => {
+  const tokenList = normalizeTokens(tokens);
   if (tokenList.length === 0) {
     return { success: false, delivery: "not_sent", reason: "missing_token" };
   }
 
-  const validTokens = tokenList.filter((token) => Expo.isExpoPushToken(token));
-  const invalidCount = tokenList.length - validTokens.length;
-  for (const token of tokenList) {
-    if (!Expo.isExpoPushToken(token)) {
-      await clearPushToken(token);
-      console.warn("[Push] Removed a malformed Expo token from user storage");
-    }
-  }
-  if (validTokens.length === 0) {
-    return { success: false, delivery: "not_sent", reason: "invalid_token" };
-  }
-
-  const ticketTokens = [];
-  let ticketErrors = invalidCount;
+  let messaging;
   try {
-    const messages = validTokens.map((token) => ({
-      to: token,
-      sound: "default",
-      title,
-      body,
-      data,
-      channelId: "default",
-    }));
-
-    for (const chunk of expo.chunkPushNotifications(messages)) {
-      const tickets = await expo.sendPushNotificationsAsync(chunk);
-      for (let index = 0; index < tickets.length; index += 1) {
-        const ticket = tickets[index];
-        const token = chunk[index]?.to;
-        if (ticket.status === "ok" && ticket.id) {
-          ticketTokens.push({ id: ticket.id, token });
-        } else {
-          ticketErrors += 1;
-          const errorCode = ticket.details?.error || "ticket_error";
-          console.warn(`[Push] Expo ticket error: ${errorCode}`);
-          if (errorCode === "DeviceNotRegistered" && token) {
-            await clearPushToken(token);
-          }
-        }
-      }
-    }
-
-    if (ticketTokens.length > 0) {
-      scheduleReceiptCheck(ticketTokens);
-    }
-
-    const delivery =
-      ticketTokens.length > 0
-        ? "accepted_by_expo_receipt_pending"
-        : "not_accepted";
-    console.log(
-      `[Push] Expo result: accepted=${ticketTokens.length}, ticketErrors=${ticketErrors}; device delivery is not yet confirmed`,
-    );
-    return {
-      success: ticketTokens.length > 0,
-      delivery,
-      accepted: ticketTokens.length,
-      ticketErrors,
-      receiptCheckScheduled: ticketTokens.length > 0,
-    };
+    messaging = getFirebaseMessaging();
   } catch (error) {
-    console.error("[Push] Expo request failed:", error.message || error);
+    console.error("[Push] Firebase is not configured:", error.message || error);
     return {
       success: false,
-      delivery: "request_failed",
-      reason: error.message || "request_failed",
-      accepted: ticketTokens.length,
-      ticketErrors,
+      delivery: "not_configured",
+      reason: "firebase_not_configured",
     };
   }
+
+  const result = {
+    success: false,
+    delivery: "not_accepted",
+    attempted: tokenList.length,
+    accepted: 0,
+    failed: 0,
+    invalidTokens: 0,
+    requestErrors: 0,
+  };
+  const fcmData = toFcmData(data);
+
+  for (let start = 0; start < tokenList.length; start += FCM_BATCH_SIZE) {
+    const batch = tokenList.slice(start, start + FCM_BATCH_SIZE);
+    const message = {
+      tokens: batch,
+      notification: {
+        title: String(title || "New notification"),
+        body: String(body || "You have a new notification"),
+      },
+      data: fcmData,
+      android: {
+        notification: {
+          channelId: options.channelId || "default",
+          sound: "default",
+        },
+      },
+      apns: {
+        payload: {
+          aps: { sound: "default" },
+        },
+      },
+    };
+
+    try {
+      const response = await messaging.sendEachForMulticast(message);
+      result.accepted += response.successCount;
+      result.failed += response.failureCount;
+
+      await Promise.all(
+        response.responses.map(async (sendResponse, index) => {
+          if (sendResponse.success) return;
+          const code = sendResponse.error?.code || "messaging/send-failed";
+          if (!isInvalidTokenError(code)) return;
+          result.invalidTokens += 1;
+          try {
+            await clearFcmToken(batch[index], options.userId);
+          } catch (cleanupError) {
+            console.error("[Push] Failed to clear invalid FCM token:", cleanupError.message || cleanupError);
+          }
+        }),
+      );
+    } catch (error) {
+      result.failed += batch.length;
+      result.requestErrors += 1;
+      console.error("[Push] FCM request failed:", error.message || error);
+    }
+  }
+
+  result.success = result.accepted > 0;
+  result.delivery = result.success ? "accepted_by_fcm" : "not_accepted";
+  console.log(
+    `[Push] FCM result: attempted=${result.attempted}, accepted=${result.accepted}, failed=${result.failed}, invalid=${result.invalidTokens}`,
+  );
+  return result;
 };
 
-module.exports = { expo, Expo, sendExpoNotification };
+module.exports = {
+  FCM_BATCH_SIZE,
+  clearFcmToken,
+  getFcmTokens,
+  normalizeTokens,
+  sendFcmNotification,
+};

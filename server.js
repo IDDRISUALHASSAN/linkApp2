@@ -24,7 +24,7 @@ const {
 } = require("./routes/inquiryRouter");
 const Message = require("./model/message");
 const User = require("./model/user");
-const { sendExpoNotification } = require("./notificationHelper");
+const { getFcmTokens, sendFcmNotification } = require("./notificationHelper");
 const { normalizePhoneNumber } = require("./services/mnotifyOtp");
 
 const app = express();
@@ -35,7 +35,7 @@ app.use(bodyParser.json());
 
 // Root route for testing on Render
 app.get("/", (req, res) => {
-  res.send("LinkApp backend is live and running on Render!");
+  res.send("LinkApp backend is live and running, MAllam!");
 });
 
 app.get("/health", (req, res) => {
@@ -263,30 +263,29 @@ io.on("connection", (socket) => {
         `[Message] ${to} is actively viewing this chat â€” skipping push`,
       );
     } else {
-      const receiver = await User.findOne({ PhoneNumber: to }).select(
-        "expoPushToken expoPushTokens",
-      );
-      const pushTokens = receiver
-        ? [
-            ...new Set(
-              [
-                ...(receiver.expoPushTokens || []),
-                receiver.expoPushToken,
-              ].filter(Boolean),
-            ),
-          ]
-        : [];
-      if (pushTokens.length > 0) {
-        console.log(`[Message] Sending push notification to ${to}`);
-        const expoResponse = await sendExpoNotification(
-          pushTokens,
-          "New message",
-          `${from}: ${trimmedText}`,
-          { type: "chat_message", from, to, senderId: from },
+      try {
+        const receiver = await User.findOne({ PhoneNumber: to }).select(
+          "_id fcmToken fcmTokens notificationPrefs",
         );
-        console.log(`[Message] Push result for ${to}:`, expoResponse);
-      } else {
-        console.log(`[Message] No push token stored for ${to} â€” push skipped`);
+        const pushTokens = getFcmTokens(receiver);
+        const prefs = receiver?.notificationPrefs || {};
+        if (prefs.all === false || prefs.messages === false) {
+          console.log(`[Message] Push disabled by preferences for ${to}`);
+        } else if (pushTokens.length > 0) {
+          console.log(`[Message] Sending push notification to ${to}`);
+          const fcmResponse = await sendFcmNotification(
+            pushTokens,
+            "New message",
+            "You have a new message",
+            { type: "chat_message", from, to, senderId: from },
+            { userId: receiver._id },
+          );
+          console.log(`[Message] Push result for ${to}:`, fcmResponse);
+        } else {
+          console.log(`[Message] No FCM token stored for ${to} â€” push skipped`);
+        }
+      } catch (pushError) {
+        console.error(`[Message] Push failed for ${to}:`, pushError.message || pushError);
       }
     }
 

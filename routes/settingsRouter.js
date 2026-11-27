@@ -32,6 +32,7 @@ const defaultPrefs = () => ({
   comments: true,
   follows: true,
   messages: true,
+  inquiries: true,
 });
 
 const pickSettings = (user) => ({

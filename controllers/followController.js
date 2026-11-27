@@ -78,14 +78,18 @@ exports.followUser = async (req, res) => {
         { $inc: { followingCount: 1 } },
       ).session(session);
 
-      await createAndSendNotification({
+      await session.commitTransaction();
+
+      // Send only after the follow transaction is durable. Push delivery must
+      // not turn a committed follow into a failed HTTP response.
+      createAndSendNotification({
         io,
         recipientId: targetId,
         senderId: userId,
         type: "follow",
+      }).catch((notificationError) => {
+        console.error("Follow notification failed:", notificationError.message || notificationError);
       });
-
-      await session.commitTransaction();
     } catch (err) {
       await session.abortTransaction();
 

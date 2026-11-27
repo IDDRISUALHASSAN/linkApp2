@@ -18,6 +18,10 @@ const userSchema = new mongoose.Schema(
     isVerified: { type: Boolean, default: false },
     online: { type: Boolean, default: false },
     lastSeen: { type: Date, default: null },
+    // FCM registration tokens for the user's active devices.
+    fcmToken: { type: String, default: "" },
+    fcmTokens: { type: [String], default: [] },
+    // Legacy Expo fields are retained only during client migration and are not sent.
     expoPushToken: { type: String, default: "" },
     expoPushTokens: { type: [String], default: [] },
     profilePic: { type: String, default: "" },
