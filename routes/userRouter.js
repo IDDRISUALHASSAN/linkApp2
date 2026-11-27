@@ -1087,8 +1087,20 @@ const { phoneNumbers, countryCode } = req.body;
       } catch {}
     }
     const blockedByMe = (requester?.blockedUsers || []).map((id) => String(id));
+    // DB stores numbers in mixed formats ("+233549921533", "0549921533", raw test
+    // numbers like "1111111112"), while cleanedNumbers are E.164 without the "+".
+    // Match either the exact value OR any stored number whose digits end with the
+    // normalized digits, so "+"-prefixed and locally-formatted entries still match.
+    const digitsOf = (n) => String(n).replace(/\D/g, "");
+    const phoneOr = [
+      { PhoneNumber: { $in: cleanedNumbers } },
+      ...cleanedNumbers.map((n) => {
+        const digits = digitsOf(n);
+        return { PhoneNumber: { $regex: `${digits}$` } };
+      }),
+    ];
     const users = await User.find(
-      { PhoneNumber: { $in: cleanedNumbers }, ...(blockedByMe.length ? { _id: { $nin: blockedByMe } } : {}) },
+      { $or: phoneOr, ...(blockedByMe.length ? { _id: { $nin: blockedByMe } } : {}) },
       "name PhoneNumber online lastSeen profilePic blockedUsers",
     ).lean();
     const filtered = users
