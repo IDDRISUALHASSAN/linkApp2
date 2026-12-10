@@ -49,6 +49,18 @@ Content-Type: application/json
 
 The mobile build must include Firebase Messaging support and request notification permission where required by the platform. The backend cannot obtain an FCM token on behalf of the mobile client.
 
+### Socket.IO authentication
+
+Socket.IO connections must authenticate with the LinkApp JWT returned at login:
+
+```js
+const socket = io("https://linkapp2.onrender.com", {
+  auth: { token: linkappJwt },
+});
+```
+
+Unauthenticated or expired sessions are rejected. The server derives the account identity from the JWT; identity fields such as `phoneNumber` and `from` in socket event payloads are not trusted. For example, request chat history with `{ to: recipientPhoneNumber }`.
+
 ### Delivery behavior
 
 - Social events: like, comment, reply, comment like, and follow.

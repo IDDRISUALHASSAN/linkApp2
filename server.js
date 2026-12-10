@@ -11,6 +11,7 @@ const fs = require("fs");
 require("dotenv").config();
 
 const { Server } = require("socket.io");
+const socketAuth = require("./middleware/socketAuth");
 
 const userRouter = require("./routes/userRouter");
 const videoRouter = require("./routes/videoRouter");
@@ -70,6 +71,7 @@ const io = new Server(server, {
   pingInterval: 25000,
   pingTimeout: 60000,
 });
+io.use(socketAuth);
 
 //attached globally
 app.set("io", io);
@@ -122,10 +124,8 @@ const emitToUser = (phoneNumber, event, payload) => {
 io.on("connection", (socket) => {
   console.log("Socket connected:", socket.id);
 
-  socket.on("login", async (phoneNumber) => {
-    if (typeof phoneNumber !== "string" || !phoneNumber.trim()) return;
-    phoneNumber = normalizePhoneNumber(phoneNumber.trim());
-    if (!phoneNumber) return;
+  socket.on("login", async () => {
+    const phoneNumber = socket.data.phoneNumber;
 
     const previousPhone = socketUsers.get(socket.id);
     if (previousPhone && previousPhone !== phoneNumber) {
@@ -169,50 +169,55 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("appState", ({ phoneNumber, state }) => {
-    if (!phoneNumber) return;
+  socket.on("appState", ({ state } = {}) => {
+    const phoneNumber = socket.data.phoneNumber;
+    if (!["active", "background"].includes(state)) return;
     appState[phoneNumber] = state;
     console.log(`[AppState] ${phoneNumber}: ${state}`);
   });
 
-  socket.on("viewChat", ({ phoneNumber, chatWith }) => {
-    if (!phoneNumber) return;
-    activeChats[phoneNumber] = chatWith;
-    console.log(`[ViewChat] ${phoneNumber} viewing chat with ${chatWith}`);
+  socket.on("viewChat", ({ chatWith } = {}) => {
+    const phoneNumber = socket.data.phoneNumber;
+    const chatPartner = normalizePhoneNumber(chatWith);
+    if (!chatPartner) return;
+    activeChats[phoneNumber] = chatPartner;
+    console.log(`[ViewChat] ${phoneNumber} viewing chat with ${chatPartner}`);
   });
 
-  socket.on("leaveChat", ({ phoneNumber }) => {
-    if (!phoneNumber) return;
+  socket.on("leaveChat", () => {
+    const phoneNumber = socket.data.phoneNumber;
     delete activeChats[phoneNumber];
     console.log(`[LeaveChat] ${phoneNumber} left chat view`);
   });
 
-  socket.on("message", async ({ from, to, text }) => {
-    console.log("Incoming message:", { from, to });
-    if (!from || !to || !text?.trim()) return;
+  socket.on("message", async ({ to, text } = {}) => {
+    const from = socket.data.phoneNumber;
+    if (!to || typeof text !== "string" || !text.trim()) return;
 
-    from = normalizePhoneNumber(from);
     to = normalizePhoneNumber(to);
-    if (!from || !to) return;
+    if (!to) return;
+    console.log("Incoming message:", { from, to });
 
     try {
       const [sender, receiver] = await Promise.all([
         User.findOne({ PhoneNumber: from }).select("_id blockedUsers"),
         User.findOne({ PhoneNumber: to }).select("_id blockedUsers messagePermission notificationPrefs"),
       ]);
-      if (sender && receiver) {
-        const blocked = (sender.blockedUsers || []).some((id) => String(id) === String(receiver._id)) ||
-          (receiver.blockedUsers || []).some((id) => String(id) === String(sender._id));
-        if (blocked) return;
-        const perm = receiver.messagePermission || "everyone";
-        if (perm === "none") return;
-        if (perm === "followers") {
-          const Follow = require("./model/follow");
-          const follows = await Follow.findOne({ follower: sender._id, following: receiver._id }).lean();
-          if (!follows) return;
-        }
+      if (!sender || !receiver) return;
+      const blocked = (sender.blockedUsers || []).some((id) => String(id) === String(receiver._id)) ||
+        (receiver.blockedUsers || []).some((id) => String(id) === String(sender._id));
+      if (blocked) return;
+      const perm = receiver.messagePermission || "everyone";
+      if (perm === "none") return;
+      if (perm === "followers") {
+        const Follow = require("./model/follow");
+        const follows = await Follow.findOne({ follower: sender._id, following: receiver._id }).lean();
+        if (!follows) return;
       }
-    } catch (e) { console.error("Message permission check error:", e.message); }
+    } catch (e) {
+      console.error("Message permission check error:", e.message);
+      return;
+    }
 
     const trimmedText = text.trim();
     const msg = new Message({
@@ -378,8 +383,10 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("loadHistory", async ({ from, to }) => {
-    if (!from || !to) return;
+  socket.on("loadHistory", async ({ to } = {}) => {
+    const from = socket.data.phoneNumber;
+    to = normalizePhoneNumber(to);
+    if (!to) return;
     try {
       const history = await Message.find({
         $or: [
@@ -394,49 +401,33 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("typing", ({ from, to, isTyping }) => {
-    if (typeof from !== "string" || typeof to !== "string") return;
-    if (socketUsers.has(socket.id) && socketUsers.get(socket.id) !== from) return;
+  socket.on("typing", ({ to, isTyping } = {}) => {
+    const from = socket.data.phoneNumber;
+    to = normalizePhoneNumber(to);
+    if (!to) return;
     if (onlineUsers[to]) {
       emitToUser(to, "typing", { from, isTyping: Boolean(isTyping) });
     }
   });
 
-  socket.on("stopTyping", ({ from, to }) => {
-    if (typeof from !== "string" || typeof to !== "string") return;
-    if (socketUsers.has(socket.id) && socketUsers.get(socket.id) !== from) return;
+  socket.on("stopTyping", ({ to } = {}) => {
+    const from = socket.data.phoneNumber;
+    to = normalizePhoneNumber(to);
+    if (!to) return;
     if (onlineUsers[to]) {
       emitToUser(to, "stopTyping", { from });
       emitToUser(to, "typing", { from, isTyping: false });
     }
   });
 
-  socket.on("join", (userId) => {
-    socket.join(userId);
-    console.log(`${userId} joined their room`);
+  socket.on("join", () => {
+    socket.join(`user:${socket.data.phoneNumber}`);
+    socket.join(`user:${socket.data.userId}`);
   });
 
-  // Inquiry rooms: join by BOTH userId and phoneNumber so clients that only
-  // authenticate by phone still receive inquiry events.
-  socket.on("joinInquiry", async (userIdOrPhone) => {
-    if (typeof userIdOrPhone !== "string" || !userIdOrPhone.trim()) return;
-    const key = userIdOrPhone.trim();
-    socket.join(`inquiry:${key}`);
-    try {
-      const normalizedPhone = normalizePhoneNumber(key);
-      const user = await User.findOne({
-        $or: [
-          { _id: mongoose.isValidObjectId(key) ? key : null },
-          ...(normalizedPhone ? [{ PhoneNumber: normalizedPhone }] : []),
-        ],
-      }).select("_id PhoneNumber");
-      if (user) {
-        socket.join(`inquiry:${user._id}`);
-        socket.join(`inquiry:${user.PhoneNumber}`);
-      }
-    } catch (e) {
-      console.error("joinInquiry error:", e.message);
-    }
+  socket.on("joinInquiry", () => {
+    socket.join(`inquiry:${socket.data.userId}`);
+    socket.join(`inquiry:${socket.data.phoneNumber}`);
   });
 
   socket.on("disconnect", async () => {
