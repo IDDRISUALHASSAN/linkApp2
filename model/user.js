@@ -55,6 +55,23 @@ const userSchema = new mongoose.Schema(
       inquiries: { type: Boolean, default: true },
     },
     blockedUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+    // Admin / moderation
+    role: {
+      type: String,
+      enum: ["user", "moderator", "admin"],
+      default: "user",
+    },
+    status: {
+      type: String,
+      enum: ["active", "suspended", "banned"],
+      default: "active",
+    },
+    suspendedUntil: { type: Date, default: null },
+    statusReason: { type: String, default: "" },
+    // Admin 2FA: short-lived admin token + OTP step
+    adminOtp: { type: String },
+    adminOtpExpires: { type: Date },
+    adminOtpAttempts: { type: Number, default: 0 },
     tokenVersion: { type: Number, default: 0 },
   },
   { timestamps: true },

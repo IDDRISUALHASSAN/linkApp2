@@ -19,10 +19,9 @@ const followRouter = require("./routes/followRouter");
 const notificationRouter = require("./routes/notificationRouter");
 const commentRouter = require("./routes/commentRouter");
 const settingsRouter = require("./routes/settingsRouter");
-const {
-  router: inquiryRouter,
-  startInquiryCleanup,
-} = require("./routes/inquiryRouter");
+const adminRouter = require("./routes/adminRouter");
+const reportRouter = require("./routes/reportRouter");
+const { router: inquiryRouter, startInquiryCleanup } = require("./routes/inquiryRouter");
 const Message = require("./model/message");
 const User = require("./model/user");
 const { getFcmTokens, sendFcmNotification } = require("./notificationHelper");
@@ -61,6 +60,8 @@ app.use("/", commentRouter);
 app.use("/", followRouter);
 app.use("/", notificationRouter);
 app.use("/", settingsRouter);
+app.use("/", adminRouter);
+app.use("/", reportRouter);
 app.use("/", inquiryRouter);
 
 // Create HTTP + WebSocket server

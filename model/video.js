@@ -15,6 +15,9 @@ const videoSchema = new mongoose.Schema(
     commentsCount: { type: Number, default: 0 },
     shareCount: { type: Number, default: 0 },
     downloadCount: { type: Number, default: 0 },
+    deletedAt: { type: Date, default: null },
+    deletedReason: { type: String, default: "" },
+    purgeAt: { type: Date, default: null },
   },
   { timestamps: true },
 );

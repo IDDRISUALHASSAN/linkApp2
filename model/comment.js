@@ -19,6 +19,8 @@ const commentSchema = new mongoose.Schema(
     likesCount: { type: Number, default: 0 },
     repliesCount: { type: Number, default: 0 },
     edited: { type: Boolean, default: false },
+    deletedAt: { type: Date, default: null },
+    deletedReason: { type: String, default: "" },
   },
   { timestamps: true },
 );

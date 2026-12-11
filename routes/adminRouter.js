@@ -1,0 +1,519 @@
+const express = require("express");
+const mongoose = require("mongoose");
+const createRateLimiter = require("../middleware/rateLimit");
+const authMiddleware = require("../middleware/auth");
+const { requireRole } = authMiddleware;
+const User = require("../model/user");
+const Video = require("../model/video");
+const Comment = require("../model/comment");
+const Report = require("../model/report");
+const AuditLog = require("../model/auditLog");
+const { getFcmTokens, sendFcmNotification } = require("../notificationHelper");
+const { isFirebaseConfigured } = require("../config/firebaseAdmin");
+const router = express.Router();
+
+const jwt = require("jsonwebtoken");
+const { sendSmsOtp, verifyOtp } = require("../services/mnotifyOtp");
+
+// Admin 2FA: request OTP
+router.post("/admin/request-otp", authMiddleware, requireRole("admin", "moderator"), async (req, res) => {
+  try {
+    const user = await User.findById(req.userId);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    await sendSmsOtp(user.PhoneNumber);
+    user.adminOtpExpires = new Date(Date.now() + 5 * 60 * 1000);
+    user.adminOtpAttempts = 0;
+    await user.save();
+    await audit(req, "admin_otp_request", "user", user._id, "");
+    res.json({ success: true, message: "OTP sent" });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// Admin 2FA: verify OTP and issue short-lived admin token
+router.post("/admin/verify-otp", authMiddleware, requireRole("admin", "moderator"), async (req, res) => {
+  try {
+    const { otp } = req.body;
+    if (!otp) return res.status(400).json({ success: false, message: "OTP required" });
+    const user = await User.findById(req.userId);
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    if (!user.adminOtpExpires || new Date() > user.adminOtpExpires)
+      return res.status(400).json({ success: false, message: "OTP expired" });
+    if (user.adminOtpAttempts >= 5)
+      return res.status(429).json({ success: false, message: "Too many attempts" });
+    user.adminOtpAttempts += 1;
+    const ok = await verifyOtp(user.PhoneNumber, otp).catch(() => null);
+    if (!ok) {
+      await user.save();
+      return res.status(400).json({ success: false, message: "Invalid OTP" });
+    }
+    // Issue short-lived admin token (5 min)
+    const adminToken = jwt.sign(
+      { id: user._id, tokenVersion: user.tokenVersion, admin: true },
+      process.env.JWT_SECRET,
+      { expiresIn: "5m" },
+    );
+    user.adminOtp = undefined;
+    user.adminOtpExpires = undefined;
+    user.adminOtpAttempts = 0;
+    await user.save();
+    await audit(req, "admin_otp_verify", "user", user._id, "");
+    res.json({ success: true, adminToken });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// Middleware: require admin token (short-lived) for destructive admin actions
+// Applied per-route below via requireAdminToken
+const requireAdminToken = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) return res.status(401).json({ success: false, message: "No token" });
+  const token = authHeader.split(" ")[1];
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (!decoded.admin) return res.status(403).json({ success: false, message: "Admin token required" });
+    req.userId = decoded.id;
+    req.adminToken = true;
+    next();
+  } catch (err) {
+    return res.status(401).json({ success: false, message: "Invalid or expired admin token" });
+  }
+};
+
+// Strict rate limit for admin routes
+const adminLimiter = createRateLimiter(15 * 60 * 1000, 100); // 100 req/15min
+
+router.use((req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) return res.status(401).json({ success: false, message: "No token" });
+  const token = authHeader.split(" ")[1];
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    if (!decoded.admin) return res.status(403).json({ success: false, message: "Admin token required. Complete OTP verification first." });
+    req.userId = decoded.id;
+    req.adminToken = true;
+    // load role
+    User.findById(decoded.id).select("role status").lean().then((u) => {
+      if (!u || (u.status !== "active")) return res.status(403).json({ success: false, message: "Account not active" });
+      if (!["admin", "moderator"].includes(u.role)) return res.status(403).json({ success: false, message: "Forbidden" });
+      req.userRole = u.role;
+      next();
+    }).catch(() => res.status(401).json({ success: false, message: "Invalid token" }));
+  } catch (err) {
+    return res.status(401).json({ success: false, message: "Invalid or expired admin token" });
+  }
+});
+router.use(adminLimiter);
+
+// Helper: write audit log
+const audit = async (req, action, targetType, targetId, reason = "") => {
+  try {
+    await AuditLog.create({
+      admin: req.userId,
+      action,
+      targetType,
+      targetId: String(targetId),
+      reason,
+      ip: req.ip || req.headers["x-forwarded-for"] || "",
+      userAgent: req.headers["user-agent"] || "",
+    });
+  } catch (e) {
+    console.error("Audit log failed:", e.message);
+  }
+};
+
+// Helper: notify user
+const notifyUser = async (userId, title, body) => {
+  try {
+    const user = await User.findById(userId).select("fcmToken fcmTokens").lean();
+    if (!user) return;
+    const tokens = [...(user.fcmTokens || []), user.fcmToken].filter(Boolean);
+    if (tokens.length) await sendFcmNotification(tokens, title, body, { type: "moderation" });
+  } catch (e) {
+    console.error("Notify failed:", e.message);
+  }
+};
+
+// GET /admin/stats
+router.get("/admin/stats", async (req, res) => {
+  try {
+    const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const [users, videos, comments, reports, newUsers, newUploads, newReports] = await Promise.all([
+      User.countDocuments(),
+      Video.countDocuments({ deletedAt: { $exists: false } }),
+      Comment.countDocuments({ deletedAt: { $exists: false } }),
+      Report.countDocuments(),
+      User.countDocuments({ createdAt: { $gte: since } }),
+      Video.countDocuments({ createdAt: { $gte: since } }),
+      Report.countDocuments({ createdAt: { $gte: since } }),
+    ]);
+    const last30Days = [];
+    for (let i = 29; i >= 0; i--) {
+      const d = new Date();
+      d.setDate(d.getDate() - i);
+      d.setHours(0, 0, 0, 0);
+      const next = new Date(d);
+      next.setDate(next.getDate() + 1);
+      const [u, v, r] = await Promise.all([
+        User.countDocuments({ createdAt: { $gte: d, $lt: next } }),
+        Video.countDocuments({ createdAt: { $gte: d, $lt: next } }),
+        Report.countDocuments({ createdAt: { $gte: d, $lt: next } }),
+      ]);
+      last30Days.push({ date: d.toISOString().slice(0, 10), users: u, uploads: v, reports: r });
+    }
+    res.json({
+      success: true,
+      data: {
+        totals: { users, videos, comments, reports },
+        last30DaysNew: { users: newUsers, uploads: newUploads, reports: newReports },
+        daily: last30Days,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// GET /admin/reports
+router.get("/admin/reports", async (req, res) => {
+  try {
+    const { status, type } = req.query;
+    const cursor = req.query.cursor;
+    const limit = 20;
+    const filter = {};
+    if (status) filter.status = status;
+    if (type) filter.targetType = type;
+    if (cursor) filter._id = { $lt: new mongoose.Types.ObjectId(cursor) };
+    const reports = await Report.find(filter).sort({ _id: -1 }).limit(limit + 1).lean();
+    const hasMore = reports.length > limit;
+    const items = hasMore ? reports.slice(0, limit) : reports;
+    const nextCursor = hasMore ? items[items.length - 1]._id.toString() : null;
+    res.json({ success: true, data: items, nextCursor });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// GET /admin/reports/:id
+router.get("/admin/reports/:id", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    const report = await Report.findById(req.params.id).lean();
+    if (!report) return res.status(404).json({ success: false, message: "Report not found" });
+    res.json({ success: true, data: report });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/reports/:id/resolve
+router.post("/admin/reports/:id/resolve", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    const { action, reason, days } = req.body;
+    const allowed = ["dismiss", "remove_content", "warn", "suspend", "ban"];
+    if (!allowed.includes(action))
+      return res.status(400).json({ success: false, message: "Invalid action" });
+    const report = await Report.findById(req.params.id);
+    if (!report) return res.status(404).json({ success: false, message: "Report not found" });
+    if (report.status === "resolved" || report.status === "dismissed")
+      return res.status(400).json({ success: false, message: "Already handled" });
+
+    report.status = action === "dismiss" ? "dismissed" : "resolved";
+    report.handledBy = req.userId;
+    report.resolution = action;
+    report.resolvedAt = new Date();
+    if (reason) report.details = (report.details || "") + `\nResolution: ${reason}`;
+    await report.save();
+
+    // Execute action
+    if (action === "remove_content") {
+      if (report.targetType === "video") {
+        await Video.findByIdAndUpdate(report.targetId, { deletedAt: new Date(), deletedReason: reason });
+        const v = await Video.findById(report.targetId).select("userId").lean();
+        if (v?.userId) await notifyUser(v.userId, "Content removed", `Your video was removed: ${reason}`);
+      } else if (report.targetType === "comment") {
+        await Comment.findByIdAndUpdate(report.targetId, { deletedAt: new Date(), deletedReason: reason });
+      }
+    } else if (action === "warn") {
+      const targetUser = report.targetType === "user" ? report.targetId : null;
+      if (targetUser) await notifyUser(targetUser, "Warning", reason);
+    } else if (action === "suspend" || action === "ban") {
+      const targetUser = report.targetType === "user" ? report.targetId : null;
+      if (targetUser && mongoose.isValidObjectId(targetUser)) {
+        const update = action === "ban"
+          ? { status: "banned", statusReason: reason, tokenVersion: (await User.findById(targetUser).select("tokenVersion").lean())?.tokenVersion + 1 || 1 }
+          : { status: "suspended", suspendedUntil: new Date(Date.now() + (days || 7) * 86400000), statusReason: reason };
+        await User.findByIdAndUpdate(targetUser, update);
+        await notifyUser(targetUser, action === "ban" ? "Account banned" : "Account suspended", reason);
+      }
+    }
+
+    await audit(req, "report_resolve", "report", report._id, reason);
+    res.json({ success: true, data: report });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// GET /admin/users
+router.get("/admin/users", async (req, res) => {
+  try {
+    const { search, status } = req.query;
+    const cursor = req.query.cursor;
+    const limit = 20;
+    const filter = {};
+    if (status) filter.status = status;
+    if (search) filter.$or = [{ name: new RegExp(search, "i") }, { PhoneNumber: new RegExp(search, "i") }, { username: new RegExp(search, "i") }];
+    if (cursor) filter._id = { $lt: new mongoose.Types.ObjectId(cursor) };
+    const users = await User.find(filter)
+      .select("name username PhoneNumber role status suspendedUntil createdAt")
+      .sort({ _id: -1 })
+      .limit(limit + 1)
+      .lean();
+    const hasMore = users.length > limit;
+    const items = hasMore ? users.slice(0, limit) : users;
+    const nextCursor = hasMore ? items[items.length - 1]._id.toString() : null;
+    res.json({ success: true, data: items, nextCursor });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// GET /admin/users/:id
+router.get("/admin/users/:id", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    const user = await User.findById(req.params.id)
+      .select("name username PhoneNumber role status suspendedUntil statusReason createdAt followersCount followingCount isPrivate")
+      .lean();
+    if (!user) return res.status(404).json({ success: false, message: "User not found" });
+    res.json({ success: true, data: user });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/users/:id/suspend
+router.post("/admin/users/:id/suspend", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    if (req.params.id === req.userId)
+      return res.status(403).json({ success: false, message: "Cannot modify yourself" });
+    const { reason, days } = req.body;
+    const target = await User.findById(req.params.id);
+    if (!target) return res.status(404).json({ success: false, message: "User not found" });
+    if (target.role === "admin" && req.userRole !== "admin")
+      return res.status(403).json({ success: false, message: "Cannot suspend admin" });
+    target.status = "suspended";
+    target.suspendedUntil = new Date(Date.now() + (days || 7) * 86400000);
+    target.statusReason = reason || "";
+    await target.save();
+    await notifyUser(target._id, "Account suspended", reason || "Your account has been suspended");
+    await audit(req, "user_suspend", "user", target._id, reason);
+    res.json({ success: true, data: { status: target.status, suspendedUntil: target.suspendedUntil } });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/users/:id/ban
+router.post("/admin/users/:id/ban", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    if (req.params.id === req.userId)
+      return res.status(403).json({ success: false, message: "Cannot modify yourself" });
+    const { reason } = req.body;
+    const target = await User.findById(req.params.id);
+    if (!target) return res.status(404).json({ success: false, message: "User not found" });
+    if (target.role === "admin")
+      return res.status(403).json({ success: false, message: "Cannot ban admin" });
+    // Last admin check
+    if (target.role === "admin") {
+      const adminCount = await User.countDocuments({ role: "admin", status: { $ne: "banned" } });
+      if (adminCount <= 1) return res.status(403).json({ success: false, message: "Cannot ban last admin" });
+    }
+    target.status = "banned";
+    target.statusReason = reason || "";
+    target.tokenVersion = (target.tokenVersion || 0) + 1;
+    await target.save();
+    await notifyUser(target._id, "Account banned", reason || "Your account has been banned");
+    await audit(req, "user_ban", "user", target._id, reason);
+    res.json({ success: true, data: { status: target.status } });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/users/:id/restore
+router.post("/admin/users/:id/restore", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    const target = await User.findById(req.params.id);
+    if (!target) return res.status(404).json({ success: false, message: "User not found" });
+    target.status = "active";
+    target.suspendedUntil = null;
+    target.statusReason = "";
+    await target.save();
+    await audit(req, "user_restore", "user", target._id, req.body?.reason || "");
+    res.json({ success: true, data: { status: target.status } });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/users/:id/force-logout
+router.post("/admin/users/:id/force-logout", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    const target = await User.findById(req.params.id);
+    if (!target) return res.status(404).json({ success: false, message: "User not found" });
+    target.tokenVersion = (target.tokenVersion || 0) + 1;
+    await target.save();
+    await audit(req, "user_force_logout", "user", target._id, req.body?.reason || "");
+    res.json({ success: true, message: "User logged out" });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/users/:id/role (admin only)
+router.post("/admin/users/:id/role", requireRole("admin"), async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    if (req.params.id === req.userId)
+      return res.status(403).json({ success: false, message: "Cannot change own role" });
+    const { role, reason } = req.body;
+    if (!["user", "moderator", "admin"].includes(role))
+      return res.status(400).json({ success: false, message: "Invalid role" });
+    const target = await User.findById(req.params.id);
+    if (!target) return res.status(404).json({ success: false, message: "User not found" });
+    // Last admin check for demotion
+    if (target.role === "admin" && role !== "admin") {
+      const adminCount = await User.countDocuments({ role: "admin", status: { $ne: "banned" } });
+      if (adminCount <= 1) return res.status(403).json({ success: false, message: "Cannot demote last admin" });
+    }
+    const oldRole = target.role;
+    target.role = role;
+    await target.save();
+    await audit(req, "role_change", "user", target._id, reason || `changed from ${oldRole} to ${role}`);
+    res.json({ success: true, data: { role: target.role } });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// GET /admin/videos
+router.get("/admin/videos", async (req, res) => {
+  try {
+    const { search } = req.query;
+    const cursor = req.query.cursor;
+    const limit = 20;
+    const filter = { deletedAt: { $exists: false } };
+    if (search) filter.$or = [{ title: new RegExp(search, "i") }, { description: new RegExp(search, "i") }];
+    if (cursor) filter._id = { $lt: new mongoose.Types.ObjectId(cursor) };
+    const videos = await Video.find(filter).sort({ _id: -1 }).limit(limit + 1).lean();
+    const hasMore = videos.length > limit;
+    const items = hasMore ? videos.slice(0, limit) : videos;
+    const nextCursor = hasMore ? items[items.length - 1]._id.toString() : null;
+    res.json({ success: true, data: items, nextCursor });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// DELETE /admin/videos/:id (soft delete)
+router.delete("/admin/videos/:id", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    const { reason } = req.body || {};
+    const video = await Video.findById(req.params.id);
+    if (!video) return res.status(404).json({ success: false, message: "Video not found" });
+    if (video.deletedAt) return res.status(400).json({ success: false, message: "Already deleted" });
+    video.deletedAt = new Date();
+    video.deletedReason = reason || "";
+    video.purgeAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
+    await video.save();
+    // Remove Cloudinary asset only at final purge (scheduled job) — keep for 30 days
+    const owner = await User.findById(video.userId).select("_id").lean();
+    if (owner) await notifyUser(owner._id, "Content removed", reason || "Your video was removed");
+    await audit(req, "video_soft_delete", "video", video._id, reason);
+    res.json({ success: true, message: "Video soft-deleted, will be purged in 30 days" });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// DELETE /admin/comments/:id (soft delete)
+router.delete("/admin/comments/:id", async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id))
+      return res.status(400).json({ success: false, message: "Invalid id" });
+    const { reason } = req.body || {};
+    const comment = await Comment.findById(req.params.id);
+    if (!comment) return res.status(404).json({ success: false, message: "Comment not found" });
+    if (comment.deletedAt) return res.status(400).json({ success: false, message: "Already deleted" });
+    comment.deletedAt = new Date();
+    comment.deletedReason = reason || "";
+    await comment.save();
+    await audit(req, "comment_soft_delete", "comment", comment._id, reason);
+    res.json({ success: true, message: "Comment soft-deleted" });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/broadcast (admin only)
+router.post("/admin/broadcast", requireRole("admin"), async (req, res) => {
+  try {
+    const { title, body, confirm } = req.body;
+    if (confirm !== true) return res.status(400).json({ success: false, message: "confirm flag required" });
+    if (!title || !body) return res.status(400).json({ success: false, message: "title and body required" });
+    const users = await User.find({ status: "active" }).select("fcmToken fcmTokens").lean();
+    const allTokens = [];
+    for (const u of users) allTokens.push(...(u.fcmTokens || []), u.fcmToken);
+    const tokens = [...new Set(allTokens.filter(Boolean))];
+    // Batch send
+    const batchSize = 500;
+    let sent = 0;
+    for (let i = 0; i < tokens.length; i += batchSize) {
+      const batch = tokens.slice(i, i + batchSize);
+      const r = await sendFcmNotification(batch, title, body, { type: "broadcast" });
+      sent += r.accepted || 0;
+    }
+    await audit(req, "broadcast", "broadcast", "all", title);
+    res.json({ success: true, message: `Broadcast sent to ${sent} devices` });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// GET /admin/audit
+router.get("/admin/audit", async (req, res) => {
+  try {
+    const cursor = req.query.cursor;
+    const limit = 50;
+    const filter = {};
+    if (cursor) filter._id = { $lt: new mongoose.Types.ObjectId(cursor) };
+    const logs = await AuditLog.find(filter).sort({ _id: -1 }).limit(limit + 1).populate("admin", "name PhoneNumber").lean();
+    const hasMore = logs.length > limit;
+    const items = hasMore ? logs.slice(0, limit) : logs;
+    const nextCursor = hasMore ? items[items.length - 1]._id.toString() : null;
+    res.json({ success: true, data: items, nextCursor });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+module.exports = router;
