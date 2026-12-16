@@ -1,14 +1,18 @@
 require("dotenv").config();
+require("dns").setServers(["8.8.8.8", "1.1.1.1"]);
 const mongoose = require("mongoose");
 const readline = require("readline");
 const User = require("../model/user");
-const { normalizePhoneNumber } = require("../services/arkeselOtp");
+const { normalizePhoneNumber } = require("../services/mnotifyOtp");
 
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 const ask = (q) => new Promise((r) => rl.question(q, r));
 
 const run = async () => {
-  const phone = (await ask("Phone number of existing user to promote to admin: ")).trim();
+  const phoneArg = process.argv[2];
+  const phone = phoneArg
+    ? phoneArg.trim()
+    : (await ask("Phone number of existing user to promote to admin: ")).trim();
   const normalized = normalizePhoneNumber(phone);
   if (!normalized) {
     console.error("Invalid phone number");
