@@ -17,13 +17,11 @@ export function notifyAuthStateChanged(userId) {
 
 export function isAuthError(err) {
   if (!err) return false;
-  if (err.status === 401 || err.status === 403) return true;
+  if (err.status === 401) return true;
   const msg = (err.message || "").toLowerCase();
   return (
     msg.includes("invalid token") ||
     msg.includes("unauthorized") ||
-    msg.includes("forbidden") ||
-    msg.includes("expired") ||
     msg.includes("no token")
   );
 }
@@ -93,7 +91,7 @@ export async function apiRequest(path, options = {}) {
     const error = new Error(data.message || `Request failed with ${res.status}`);
     error.status = res.status;
     error.data = data;
-    error.isAuthError = res.status === 401 || res.status === 403;
+    error.isAuthError = res.status === 401;
     throw error;
   }
 

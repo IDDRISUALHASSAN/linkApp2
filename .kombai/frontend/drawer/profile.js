@@ -116,7 +116,7 @@ export default function Profile() {
         const data = await res.json();
 
         if (!res.ok) {
-          if (res.status === 401 || res.status === 403) {
+          if (res.status === 401) {
             handleAuthError(new Error("Session expired"));
             return;
           }

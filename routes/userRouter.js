@@ -14,6 +14,7 @@ const {
   verifyOtp,
   normalizePhoneNumber,
 } = require("../services/mnotifyOtp");
+const { buildPhoneNumberMatchPatterns } = require("../services/phoneNumberLookup");
 const message = require("../model/message");
 const { time } = require("console");
 const {
@@ -1059,7 +1060,7 @@ router.get(
 //  Fetch only registered contacts
 router.post("/users", async (req, res) => {
   try {
-const { phoneNumbers, countryCode } = req.body;
+    const { phoneNumbers, countryCode } = req.body;
 
     if (!phoneNumbers || !Array.isArray(phoneNumbers)) {
       return res
@@ -1067,17 +1068,12 @@ const { phoneNumbers, countryCode } = req.body;
         .json({ success: false, message: "Invalid contacts list" });
     }
 
-    // Normalize all phone numbers to E.164 format for consistent matching
-    const normalizedNumbers = phoneNumbers
-      .map((num) => normalizePhoneNumber(num, countryCode))
-      .filter(Boolean);
+    const phonePatterns = buildPhoneNumberMatchPatterns(phoneNumbers, countryCode);
+    if (!phonePatterns.length) {
+      return res.json({ success: true, users: [] });
+    }
+    console.log("Received contacts for lookup:", phoneNumbers.length);
 
-    // Remove duplicates
-    const cleanedNumbers = [...new Set(normalizedNumbers)];
-
-    console.log("📥 Received from frontend:", cleanedNumbers);
-
-    //  Match the exact DB field: PhoneNumber (with uppercase P)
     let requester = null;
     if (req.headers.authorization) {
       try {
@@ -1087,18 +1083,9 @@ const { phoneNumbers, countryCode } = req.body;
       } catch {}
     }
     const blockedByMe = (requester?.blockedUsers || []).map((id) => String(id));
-    // DB stores numbers in mixed formats ("+233549921533", "0549921533", raw test
-    // numbers like "1111111112"), while cleanedNumbers are E.164 without the "+".
-    // Match either the exact value OR any stored number whose digits end with the
-    // normalized digits, so "+"-prefixed and locally-formatted entries still match.
-    const digitsOf = (n) => String(n).replace(/\D/g, "");
-    const phoneOr = [
-      { PhoneNumber: { $in: cleanedNumbers } },
-      ...cleanedNumbers.map((n) => {
-        const digits = digitsOf(n);
-        return { PhoneNumber: { $regex: `${digits}$` } };
-      }),
-    ];
+    const phoneOr = phonePatterns.map((pattern) => ({
+      PhoneNumber: { $regex: pattern },
+    }));
     const users = await User.find(
       { $or: phoneOr, ...(blockedByMe.length ? { _id: { $nin: blockedByMe } } : {}) },
       "name PhoneNumber online lastSeen profilePic blockedUsers",

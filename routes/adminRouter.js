@@ -1,5 +1,7 @@
 const express = require("express");
 const mongoose = require("mongoose");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
 const createRateLimiter = require("../middleware/rateLimit");
 const authMiddleware = require("../middleware/auth");
 const { requireRole } = authMiddleware;
@@ -10,10 +12,8 @@ const Report = require("../model/report");
 const AuditLog = require("../model/auditLog");
 const { getFcmTokens, sendFcmNotification } = require("../notificationHelper");
 const { isFirebaseConfigured } = require("../config/firebaseAdmin");
+const { sendSmsOtp, verifyOtp, generateOtp } = require("../services/mnotifyOtp");
 const router = express.Router();
-
-const jwt = require("jsonwebtoken");
-const { sendSmsOtp, verifyOtp } = require("../services/mnotifyOtp");
 
 // Admin 2FA: request OTP
 router.post("/admin/request-otp", authMiddleware, requireRole("admin", "moderator"), async (req, res) => {
@@ -511,6 +511,111 @@ router.get("/admin/audit", async (req, res) => {
     const items = hasMore ? logs.slice(0, limit) : logs;
     const nextCursor = hasMore ? items[items.length - 1]._id.toString() : null;
     res.json({ success: true, data: items, nextCursor });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/login — phone + password, admin role required
+router.post("/admin/login", async (req, res) => {
+  try {
+    const { PhoneNumber, password } = req.body;
+    if (!PhoneNumber || !password) {
+      return res.status(400).json({ success: false, message: "Phone number and password required" });
+    }
+    const normalizedPhone = require("../services/mnotifyOtp").normalizePhoneNumber(PhoneNumber);
+    if (!normalizedPhone) {
+      return res.status(400).json({ success: false, message: "Invalid phone number format" });
+    }
+    const user = await User.findOne({ PhoneNumber: normalizedPhone });
+    if (!user) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+    if (user.role !== "admin") {
+      return res.status(403).json({ success: false, message: "you are not registed" });
+    }
+    if (user.status === "banned") {
+      return res.status(403).json({ success: false, message: "Account banned" });
+    }
+    if (user.status === "suspended") {
+      if (user.suspendedUntil && new Date() < user.suspendedUntil) {
+        return res.status(403).json({ success: false, message: "Account suspended" });
+      }
+      await User.updateOne({ _id: user._id }, { $set: { status: "active", suspendedUntil: null, statusReason: "" } });
+    }
+    const isMatch = await bcrypt.compare(password, user.password);
+    if (!isMatch) {
+      return res.status(400).json({ success: false, message: "Invalid credentials" });
+    }
+    const token = jwt.sign(
+      { id: user._id, tokenVersion: user.tokenVersion, role: user.role },
+      process.env.JWT_SECRET,
+      { expiresIn: "30d" },
+    );
+    res.json({ success: true, token, user: { _id: user._id, name: user.name, PhoneNumber: user.PhoneNumber, role: user.role } });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/password-reset-request — request OTP for password reset
+router.post("/admin/password-reset-request", async (req, res) => {
+  try {
+    const { PhoneNumber } = req.body;
+    if (!PhoneNumber) {
+      return res.status(400).json({ success: false, message: "Phone number required" });
+    }
+    const normalizedPhone = require("../services/mnotifyOtp").normalizePhoneNumber(PhoneNumber);
+    if (!normalizedPhone) {
+      return res.status(400).json({ success: false, message: "Invalid phone number format" });
+    }
+    const user = await User.findOne({ PhoneNumber: normalizedPhone, role: "admin" });
+    if (!user) {
+      return res.status(404).json({ success: false, message: "you are not registed" });
+    }
+    const otp = generateOtp();
+    user.otp = otp;
+    user.otpExpires = new Date(Date.now() + 10 * 60 * 1000);
+    user.otpPurpose = "password_reset";
+    await user.save();
+    await sendSmsOtp(normalizedPhone);
+    res.json({ success: true, message: "OTP sent for password reset" });
+  } catch (err) {
+    res.status(500).json({ success: false, message: "Server error" });
+  }
+});
+
+// POST /admin/password-reset — verify OTP and set new password
+router.post("/admin/password-reset", async (req, res) => {
+  try {
+    const { PhoneNumber, otp, newPassword } = req.body;
+    if (!PhoneNumber || !otp || !newPassword) {
+      return res.status(400).json({ success: false, message: "Phone number, OTP, and new password required" });
+    }
+    const normalizedPhone = require("../services/mnotifyOtp").normalizePhoneNumber(PhoneNumber);
+    if (!normalizedPhone) {
+      return res.status(400).json({ success: false, message: "Invalid phone number format" });
+    }
+    const user = await User.findOne({ PhoneNumber: normalizedPhone, role: "admin" });
+    if (!user) {
+      return res.status(404).json({ success: false, message: "you are not registed" });
+    }
+    if (!user.otp || !user.otpExpires || new Date() > user.otpExpires) {
+      return res.status(400).json({ success: false, message: "OTP expired or not requested" });
+    }
+    if (user.otp !== otp) {
+      return res.status(400).json({ success: false, message: "Invalid OTP" });
+    }
+    if (user.otpPurpose !== "password_reset") {
+      return res.status(400).json({ success: false, message: "OTP not intended for password reset" });
+    }
+    user.password = await bcrypt.hash(newPassword, 10);
+    user.otp = undefined;
+    user.otpExpires = undefined;
+    user.otpPurpose = undefined;
+    user.tokenVersion = (user.tokenVersion || 0) + 1;
+    await user.save();
+    res.json({ success: true, message: "Password reset successful" });
   } catch (err) {
     res.status(500).json({ success: false, message: "Server error" });
   }
