@@ -85,7 +85,14 @@ const requireAdminToken = (req, res, next) => {
 // Strict rate limit for admin routes
 const adminLimiter = createRateLimiter(15 * 60 * 1000, 100); // 100 req/15min
 
+// Public admin routes that must NOT require an existing admin token
+const PUBLIC_ADMIN_PATHS = [
+  "/admin/login",
+  "/admin/password-reset-request",
+  "/admin/password-reset",
+];
 router.use((req, res, next) => {
+  if (PUBLIC_ADMIN_PATHS.includes(req.path)) return next();
   const authHeader = req.headers.authorization;
   if (!authHeader) return res.status(401).json({ success: false, message: "No token" });
   const token = authHeader.split(" ")[1];
@@ -554,7 +561,8 @@ router.post("/admin/login", async (req, res) => {
     );
     res.json({ success: true, token, user: { _id: user._id, name: user.name, PhoneNumber: user.PhoneNumber, role: user.role } });
   } catch (err) {
-    res.status(500).json({ success: false, message: "Server error" });
+    console.error("admin/login error:", err);
+    res.status(500).json({ success: false, message: "Server error", detail: err.message });
   }
 });
 
