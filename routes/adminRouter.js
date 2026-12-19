@@ -20,7 +20,14 @@ router.post("/admin/request-otp", authMiddleware, requireRole("admin", "moderato
   try {
     const user = await User.findById(req.userId);
     if (!user) return res.status(404).json({ success: false, message: "User not found" });
-    await sendSmsOtp(user.PhoneNumber);
+    const otp = generateOtp();
+    try {
+      await sendSmsOtp(user.PhoneNumber, otp);
+    } catch (error) {
+      console.error("Admin OTP send failed:", error.message);
+      return res.status(502).json({ success: false, message: "Could not send OTP SMS. Try again." });
+    }
+    user.adminOtp = otp;
     user.adminOtpExpires = new Date(Date.now() + 5 * 60 * 1000);
     user.adminOtpAttempts = 0;
     await user.save();
@@ -43,7 +50,7 @@ router.post("/admin/verify-otp", authMiddleware, requireRole("admin", "moderator
     if (user.adminOtpAttempts >= 5)
       return res.status(429).json({ success: false, message: "Too many attempts" });
     user.adminOtpAttempts += 1;
-    const ok = await verifyOtp(user.PhoneNumber, otp).catch(() => null);
+    const ok = verifyOtp(otp, user.adminOtp);
     if (!ok) {
       await user.save();
       return res.status(400).json({ success: false, message: "Invalid OTP" });
