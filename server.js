@@ -191,121 +191,159 @@ io.on("connection", (socket) => {
     console.log(`[LeaveChat] ${phoneNumber} left chat view`);
   });
 
-  socket.on("message", async ({ to, text } = {}) => {
+  socket.on("message", async (payload = {}) => {
     const from = socket.data.phoneNumber;
-    if (!to || typeof text !== "string" || !text.trim()) return;
+    const { to: rawTo, text, clientId } = payload || {};
+    const normalizedClientId =
+      typeof clientId === "string" && clientId.trim() ? clientId.trim() : null;
+    const emitMessageError = (message) =>
+      socket.emit("messageError", { clientId: normalizedClientId, message });
 
-    to = normalizePhoneNumber(to);
-    if (!to) return;
-    console.log("Incoming message:", { from, to });
+    if (!rawTo || typeof text !== "string" || !text.trim()) {
+      emitMessageError("Message text and recipient are required");
+      return;
+    }
+
+    const to = normalizePhoneNumber(rawTo);
+    if (!to) {
+      emitMessageError("A valid recipient is required");
+      return;
+    }
+    console.log("Incoming message:", { from, to, clientId: normalizedClientId });
 
     try {
       const [sender, receiver] = await Promise.all([
         User.findOne({ PhoneNumber: from }).select("_id blockedUsers"),
         User.findOne({ PhoneNumber: to }).select("_id blockedUsers messagePermission notificationPrefs"),
       ]);
-      if (!sender || !receiver) return;
-      const blocked = (sender.blockedUsers || []).some((id) => String(id) === String(receiver._id)) ||
+      if (!sender || !receiver) {
+        emitMessageError("Recipient was not found");
+        return;
+      }
+      const blocked =
+        (sender.blockedUsers || []).some((id) => String(id) === String(receiver._id)) ||
         (receiver.blockedUsers || []).some((id) => String(id) === String(sender._id));
-      if (blocked) return;
+      if (blocked) {
+        emitMessageError("Messages are not allowed between these accounts");
+        return;
+      }
       const perm = receiver.messagePermission || "everyone";
-      if (perm === "none") return;
+      if (perm === "none") {
+        emitMessageError("This user does not accept messages");
+        return;
+      }
       if (perm === "followers") {
         const Follow = require("./model/follow");
         const follows = await Follow.findOne({ follower: sender._id, following: receiver._id }).lean();
-        if (!follows) return;
+        if (!follows) {
+          emitMessageError("Follow this user before sending a message");
+          return;
+        }
       }
-    } catch (e) {
-      console.error("Message permission check error:", e.message);
+    } catch (error) {
+      console.error("Message permission check error:", error.message);
+      emitMessageError("Could not verify message permissions");
       return;
     }
 
     const trimmedText = text.trim();
-    const msg = new Message({
-      from,
-      to,
-      text: trimmedText,
-      createdAt: new Date(),
-      read: false,
-    });
-
-    msg.status = "sent";
-    await msg.save();
-    console.log(`[Message] Saved message from ${from} to ${to}`);
-
-    // Deliver in real time via Socket.IO when the recipient has a connected socket
-    if (onlineUsers[to]) {
-      const deliveredPayload = {
-        ...msg.toObject(),
-        status: "delivered",
-        deliveredAt: new Date().toISOString(),
-      };
-      emitToUser(to, "message", deliveredPayload);
-      emitToUser(to, "notification", {
-        from,
-        message: trimmedText,
-        time: Date.now(),
-      });
-      socket.emit("messageDelivered", {
-        messageId: msg._id.toString(),
-        status: "delivered",
-        deliveredAt: new Date().toISOString(),
-      });
-      console.log(
-        `[Message] Socket delivered to ${to} (socket: ${onlineUsers[to]})`,
-      );
-    } else {
-      console.log(`[Message] ${to} has no active socket`);
-    }
-
-    // Determine whether a push notification should be sent.
-    // Skip push only when the recipient is in the foreground AND actively reading
-    // this specific conversation (the socket already delivers the message in real time).
-    const recipientIsViewingChat =
-      appState[to] === "active" && activeChats[to] === from;
-
-    if (recipientIsViewingChat) {
-      console.log(
-        `[Message] ${to} is actively viewing this chat â€” skipping push`,
-      );
-    } else {
-      try {
-        const receiver = await User.findOne({ PhoneNumber: to }).select(
-          "_id fcmToken fcmTokens notificationPrefs",
-        );
-        const pushTokens = getFcmTokens(receiver);
-        const prefs = receiver?.notificationPrefs || {};
-        if (prefs.all === false || prefs.messages === false) {
-          console.log(`[Message] Push disabled by preferences for ${to}`);
-        } else if (pushTokens.length > 0) {
-          console.log(`[Message] Sending push notification to ${to}`);
-          const fcmResponse = await sendFcmNotification(
-            pushTokens,
-            "New message",
-            "You have a new message",
-            { type: "chat_message", from, to, senderId: from },
-            { userId: receiver._id },
-          );
-          console.log(`[Message] Push result for ${to}:`, fcmResponse);
-        } else {
-          console.log(`[Message] No FCM token stored for ${to} â€” push skipped`);
+    try {
+      if (normalizedClientId) {
+        const existing = await Message.findOne({
+          from,
+          clientId: normalizedClientId,
+        });
+        if (existing) {
+          socket.emit("messageSent", existing);
+          return;
         }
-      } catch (pushError) {
-        console.error(`[Message] Push failed for ${to}:`, pushError.message || pushError);
       }
-    }
 
-    const deliveredMessage = await Message.findByIdAndUpdate(
-      msg._id,
-      {
-        $set: {
-          deliveredAt: new Date(),
+      const msg = new Message({
+        from,
+        to,
+        text: trimmedText,
+        clientId: normalizedClientId || undefined,
+        createdAt: new Date(),
+        read: false,
+        status: "sent",
+      });
+      await msg.save();
+      console.log(`[Message] Saved message from ${from} to ${to}`);
+
+      const recipientConnected = Boolean(userSockets.get(to)?.size || onlineUsers[to]);
+      if (recipientConnected) {
+        const deliveredAt = new Date();
+        const deliveredPayload = {
+          ...msg.toObject(),
           status: "delivered",
-        },
-      },
-      { new: true },
-    );
-    socket.emit("messageSent", deliveredMessage || msg);
+          deliveredAt: deliveredAt.toISOString(),
+        };
+        emitToUser(to, "message", deliveredPayload);
+        emitToUser(to, "notification", {
+          from,
+          message: trimmedText,
+          time: Date.now(),
+        });
+        await Message.updateOne(
+          { _id: msg._id },
+          { $set: { deliveredAt, status: "delivered" } },
+        );
+        socket.emit("messageDelivered", {
+          messageId: msg._id.toString(),
+          clientId: normalizedClientId,
+          status: "delivered",
+          deliveredAt: deliveredAt.toISOString(),
+        });
+        console.log(`[Message] Socket delivered to ${to}`);
+      } else {
+        console.log(`[Message] ${to} has no active socket`);
+      }
+
+      const recipientIsViewingChat =
+        appState[to] === "active" && activeChats[to] === from;
+      if (recipientIsViewingChat) {
+        console.log(`[Message] ${to} is actively viewing this chat - skipping push`);
+      } else {
+        try {
+          const receiver = await User.findOne({ PhoneNumber: to }).select(
+            "_id fcmToken fcmTokens notificationPrefs",
+          );
+          const pushTokens = getFcmTokens(receiver);
+          const prefs = receiver?.notificationPrefs || {};
+          if (prefs.all === false || prefs.messages === false) {
+            console.log(`[Message] Push disabled by preferences for ${to}`);
+          } else if (pushTokens.length > 0) {
+            const fcmResponse = await sendFcmNotification(
+              pushTokens,
+              "New message",
+              "You have a new message",
+              { type: "chat_message", from, to, senderId: from },
+              { userId: receiver._id },
+            );
+            console.log(`[Message] Push result for ${to}:`, fcmResponse);
+          }
+        } catch (pushError) {
+          console.error(`[Message] Push failed for ${to}:`, pushError.message || pushError);
+        }
+      }
+
+      const savedMessage = await Message.findById(msg._id).lean();
+      socket.emit("messageSent", savedMessage || msg.toObject());
+    } catch (error) {
+      if (error?.code === 11000 && normalizedClientId) {
+        const existing = await Message.findOne({
+          from,
+          clientId: normalizedClientId,
+        }).lean();
+        if (existing) {
+          socket.emit("messageSent", existing);
+          return;
+        }
+      }
+      console.error("Message save/delivery error:", error);
+      emitMessageError("Message could not be sent. Please try again.");
+    }
   });
 
   socket.on("likeMessage", async ({ messageId }) => {

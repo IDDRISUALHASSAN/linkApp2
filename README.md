@@ -70,7 +70,13 @@ MNOTIFY_SENDER_ID=<approved-sender-id>
 
 Use an approved sender ID and ensure the mNotify account can send to the destination number. Restart the backend after changing local environment settings. The login page reports a configuration error when either value is missing; for provider or carrier delivery failures, check the backend logs and mNotify delivery status. Never commit the API key or `.env` file.
 
-### Socket.IO authentication
+### Chat message and file delivery
+
+Text messages are sent through the authenticated Socket.IO connection. The client should include a unique `clientId` for each send and reconcile the `messageSent` event by that ID. Failed permission or persistence checks emit `messageError` with the same `clientId`; do not retry automatically without reusing that ID.
+
+Files are uploaded through `POST /messages/send-file` as multipart form data with `to`, `text`, `clientId`, and `file` fields. The sender is derived from the bearer JWT; clients must not send or trust a separate `from` field. The response contains the saved message and can be used to reconcile the local pending bubble.
+
+## Socket.IO authentication
 
 Socket.IO connections must authenticate with the LinkApp JWT returned at login:
 

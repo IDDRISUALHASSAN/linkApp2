@@ -806,12 +806,18 @@ const allowedMimeTypes = [
   "application/x-rar-compressed",
   "application/x-7z-compressed",
   "audio/mpeg",
+  "audio/mp4",
   "audio/wav",
   "audio/ogg",
   "audio/flac",
   "audio/aac",
   "audio/mp3",
+  "application/octet-stream",
+  "image/heic",
+  "image/heif",
   "video/mp4",
+  "video/webm",
+  "video/x-matroska",
   "video/mpeg",
   "video/3gpp",
   "video/3gpp2",
@@ -828,38 +834,92 @@ const uploadFile = multer({
   },
 });
 
+const parseMessageUpload = (req, res, next) => {
+  uploadFile.single("file")(req, res, (error) => {
+    if (!error) return next();
+    const status = error.code === "LIMIT_FILE_SIZE" ? 413 : 415;
+    return res.status(status).json({
+      success: false,
+      message: error.code === "LIMIT_FILE_SIZE" ? "File is too large" : error.message,
+    });
+  });
+};
+
 // ðŸ”¹ Send File (Uploads to Cloudinary)
 router.post(
   "/messages/send-file",
   authMiddleware,
-  uploadFile.single("file"),
+  parseMessageUpload,
   async (req, res) => {
     try {
-      const { from, to, text } = req.body;
+      const { to: rawTo, text, clientId } = req.body;
       const io = req.app.get("io");
+      const cleanupUpload = () => {
+        if (req.file?.path && fs.existsSync(req.file.path)) {
+          fs.unlinkSync(req.file.path);
+        }
+      };
 
-      if (!from || !to)
+      if (!rawTo) {
+        cleanupUpload();
         return res
           .status(400)
-          .json({ success: false, message: "Sender and receiver required" });
+          .json({ success: false, message: "Receiver required" });
+      }
 
-      if (!req.file)
+      if (!req.file) {
         return res
           .status(400)
           .json({ success: false, message: "File is required" });
+      }
 
-      const senderUser = await User.findOne({ PhoneNumber: from }).select("_id blockedUsers").lean();
-      const receiverUser = await User.findOne({ PhoneNumber: to }).select("_id blockedUsers messagePermission").lean();
+      const senderUser = await User.findById(req.userId)
+        .select("PhoneNumber _id blockedUsers")
+        .lean();
+      const to = normalizePhoneNumber(rawTo);
+      if (!senderUser || !to) {
+        cleanupUpload();
+        return res
+          .status(400)
+          .json({ success: false, message: "A valid receiver is required" });
+      }
+      const from = normalizePhoneNumber(senderUser.PhoneNumber);
+      const receiverUser = await User.findOne({ PhoneNumber: to })
+        .select("_id blockedUsers messagePermission")
+        .lean();
+      if (!receiverUser) {
+        cleanupUpload();
+        return res
+          .status(404)
+          .json({ success: false, message: "Recipient was not found" });
+      }
+
+      if (clientId) {
+        const existing = await Message.findOne({ from, clientId }).lean();
+        if (existing) {
+          cleanupUpload();
+          return res.json({ success: true, message: existing, duplicate: true });
+        }
+      }
       if (senderUser && receiverUser) {
         const blocked = (senderUser.blockedUsers || []).some((id) => String(id) === String(receiverUser._id)) ||
           (receiverUser.blockedUsers || []).some((id) => String(id) === String(senderUser._id));
-        if (blocked) return res.status(403).json({ success: false, message: "Not allowed" });
+        if (blocked) {
+          cleanupUpload();
+          return res.status(403).json({ success: false, message: "Not allowed" });
+        }
         const perm = receiverUser.messagePermission || "everyone";
-        if (perm === "none") return res.status(403).json({ success: false, message: "Not allowed" });
+        if (perm === "none") {
+          cleanupUpload();
+          return res.status(403).json({ success: false, message: "Not allowed" });
+        }
         if (perm === "followers") {
           const Follow = require("../model/follow");
           const follows = await Follow.findOne({ follower: senderUser._id, following: receiverUser._id }).lean();
-          if (!follows) return res.status(403).json({ success: false, message: "Not allowed" });
+          if (!follows) {
+            cleanupUpload();
+            return res.status(403).json({ success: false, message: "Not allowed" });
+          }
         }
       }
 
@@ -882,7 +942,8 @@ router.post(
       const newMessage = new Message({
         from,
         to,
-        text: text || "",
+        text: text || `📎 ${req.file.originalname}`,
+        clientId: clientId || undefined,
         fileUrl: uploadResult.secure_url,
         fileType: req.file.mimetype,
         fileName: req.file.originalname,
@@ -898,8 +959,12 @@ router.post(
       const appStateMap = req.app.get("appState");
       const activeChats = req.app.get("activeChats");
 
-      // Deliver in real time via Socket.IO when the recipient has a connected socket
+      // Deliver in real time via Socket.IO when the recipient has a connected socket.
       if (onlineUsers && onlineUsers[to]) {
+        const deliveredAt = new Date();
+        newMessage.status = "delivered";
+        newMessage.deliveredAt = deliveredAt;
+        await newMessage.save();
         io.to(onlineUsers[to]).emit("message", newMessage);
         io.to(onlineUsers[to]).emit("notification", {
           from,
@@ -949,11 +1014,20 @@ router.post(
         );
       }
 
+      const serializedMessage = newMessage.toObject();
+      const senderSocketId = onlineUsers?.[from];
+      if (senderSocketId) {
+        io?.to(senderSocketId).emit("messageSent", serializedMessage);
+      }
+
       return res.json({
         success: true,
-        message: newMessage,
+        message: serializedMessage,
       });
     } catch (err) {
+      if (req.file?.path && fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
       console.error("send-file error:", err);
       res.status(500).json({
         success: false,

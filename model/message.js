@@ -9,6 +9,7 @@ const messageSchema = new mongoose.Schema(
     deliveredAt: { type: Date, default: null },
     seenAt: { type: Date, default: null },
     status: { type: String, enum: ["sent", "delivered", "seen"], default: "sent" },
+    clientId: { type: String, trim: true, maxlength: 120 },
     fileUrl: { type: String },
     fileType: { type: String },
     fileName: { type: String },
@@ -25,6 +26,11 @@ const messageSchema = new mongoose.Schema(
     ],
   },
   { timestamps: true },
+);
+
+messageSchema.index(
+  { from: 1, clientId: 1 },
+  { unique: true, sparse: true, name: "message_sender_client_id_unique" },
 );
 
 module.exports = mongoose.model("Message", messageSchema);

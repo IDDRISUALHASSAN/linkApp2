@@ -26,16 +26,23 @@ const socketAuth = async (socket, next) => {
 
   try {
     const user = await User.findById(decoded.id)
-      .select("PhoneNumber tokenVersion")
+      .select("PhoneNumber tokenVersion status suspendedUntil")
       .lean();
     const tokenVersion =
       typeof decoded.tokenVersion === "number" ? decoded.tokenVersion : 0;
     const phoneNumber = user && normalizePhoneNumber(user.PhoneNumber);
 
+    const suspended =
+      user?.status === "suspended" &&
+      user.suspendedUntil &&
+      new Date() < user.suspendedUntil;
+
     if (
       !user ||
       (user.tokenVersion || 0) !== tokenVersion ||
-      !phoneNumber
+      !phoneNumber ||
+      user.status === "banned" ||
+      suspended
     ) {
       return next(new Error("Unauthorized"));
     }
