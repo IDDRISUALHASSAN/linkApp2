@@ -1,29 +1,36 @@
-const jwt = require("jsonwebtoken");
 const User = require("../model/user");
+const { verifyBearerToken } = require("../services/authToken");
 
 const authMiddleware = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader)
+    const { decoded, error } = verifyBearerToken(req.headers.authorization);
+    if (error === "missing") {
       return res
         .status(401)
         .json({ success: false, message: "No token provided" });
-    const token = authHeader.split(" ")[1];
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    }
+    if (error) {
+      return res.status(401).json({ success: false, message: "Invalid token" });
+    }
+
     const user = await User.findById(decoded.id)
-      .select("tokenVersion role status suspendedUntil")
+      .select("tokenVersion role status suspendedUntil statusReason")
       .lean();
-    if (!user)
+    if (!user) {
       return res
         .status(401)
         .json({ success: false, message: "Invalid token" });
-    const tokenVersion = typeof decoded.tokenVersion === "number" ? decoded.tokenVersion : 0;
+    }
+
+    const tokenVersion = Number.isInteger(decoded.tokenVersion)
+      ? decoded.tokenVersion
+      : 0;
     if ((user.tokenVersion || 0) !== tokenVersion) {
       return res
         .status(401)
         .json({ success: false, message: "Session expired" });
     }
-    // Status check
+
     if (user.status === "banned") {
       return res
         .status(403)
@@ -40,9 +47,12 @@ const authMiddleware = async (req, res, next) => {
             suspendedUntil: user.suspendedUntil,
           });
       }
-      // Auto-restore if suspension expired
-      await User.updateOne({ _id: user._id }, { $set: { status: "active", suspendedUntil: null, statusReason: "" } });
+      await User.updateOne(
+        { _id: user._id },
+        { $set: { status: "active", suspendedUntil: null, statusReason: "" } },
+      );
     }
+
     req.userId = decoded.id;
     req.tokenVersion = tokenVersion;
     req.userRole = user.role;

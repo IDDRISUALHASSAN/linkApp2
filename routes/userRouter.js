@@ -1,6 +1,7 @@
 const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+const { createUserToken, verifyBearerToken } = require("../services/authToken");
 const User = require("../model/user");
 const Message = require("../model/message");
 const fs = require("fs");
@@ -54,40 +55,37 @@ const sendSignupOtp = async (user) => {
   });
 };
 
-// helper: generate token
-const generateToken = (user) => {
-  return jwt.sign(
-    { id: user._id, tokenVersion: user.tokenVersion || 0 },
-    process.env.JWT_SECRET,
-    {
-      expiresIn: "7d",
-    },
-  );
-};
-
-// middleware: protect route
+// middleware: protect user routes
 const authMiddleware = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
-    if (!authHeader)
+    const { decoded, error } = verifyBearerToken(req.headers.authorization);
+    if (error === "missing") {
       return res
         .status(401)
         .json({ success: false, message: "No token provided" });
-    const token = authHeader.split(" ")[1];
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+    }
+    if (error) {
+      return res.status(401).json({ success: false, message: "Invalid token" });
+    }
+
     const user = await User.findById(decoded.id).select("tokenVersion").lean();
-    if (!user)
+    if (!user) {
       return res
         .status(401)
         .json({ success: false, message: "Invalid token" });
-    const tokenVersion =
-      typeof decoded.tokenVersion === "number" ? decoded.tokenVersion : 0;
+    }
+
+    const tokenVersion = Number.isInteger(decoded.tokenVersion)
+      ? decoded.tokenVersion
+      : 0;
     if ((user.tokenVersion || 0) !== tokenVersion) {
       return res
         .status(401)
         .json({ success: false, message: "Session expired" });
     }
+
     req.userId = decoded.id;
+    req.tokenVersion = tokenVersion;
     next();
   } catch (err) {
     return res.status(401).json({ success: false, message: "Invalid token" });
@@ -359,7 +357,7 @@ router.post("/login", async (req, res) => {
         .status(400)
         .json({ success: false, message: "Invalid credentials" });
 
-    const token = generateToken(user);
+    const token = createUserToken(user);
     res.json({ success: true, token, userId: user._id });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

@@ -49,6 +49,27 @@ Content-Type: application/json
 
 The mobile build must include Firebase Messaging support and request notification permission where required by the platform. The backend cannot obtain an FCM token on behalf of the mobile client.
 
+### JWT session handling
+
+The `token` returned by `POST /login` is the session credential for both chat and HTTP endpoints such as `GET /videos`. After every successful login, the mobile client must replace its stored LinkApp JWT with the returned `token` and send it on video requests exactly as:
+
+```http
+Authorization: Bearer <latest-linkapp-jwt>
+```
+
+Moving between Chat and Videos does not expire a session. The server returns `Session expired` only when an older token was intentionally revoked by a logout-all, force-logout, ban, or password-reset action. A malformed or cryptographically expired JWT returns `Invalid token` instead. Do not share an admin or previously cached device token with the user-session storage key.
+
+### Admin login SMS OTP
+
+Admin sign-in sends its verification code through mNotify Quick SMS. Configure these values in the backend's local `.env` file or deployment secret store:
+
+```dotenv
+MNOTIFY_API_KEY=<mnotify-api-key>
+MNOTIFY_SENDER_ID=<approved-sender-id>
+```
+
+Use an approved sender ID and ensure the mNotify account can send to the destination number. Restart the backend after changing local environment settings. The login page reports a configuration error when either value is missing; for provider or carrier delivery failures, check the backend logs and mNotify delivery status. Never commit the API key or `.env` file.
+
 ### Socket.IO authentication
 
 Socket.IO connections must authenticate with the LinkApp JWT returned at login:
@@ -71,6 +92,20 @@ Unauthenticated or expired sessions are rejected. The server derives the account
 - Push provider failures are logged without failing a saved message or committed social action.
 - Notification history and Socket.IO notification events remain available independently of push delivery.
 
+### Admin password recovery utility
+
+The admin password utility requires secrets from the environment and does not contain a default password:
+
+```powershell
+$env:ADMIN_PHONE="+233XXXXXXXXX"
+$env:ADMIN_PASSWORD="use-a-new-secret-password"
+node scripts/fix-admin-login.js
+Remove-Item Env:ADMIN_PHONE
+Remove-Item Env:ADMIN_PASSWORD
+```
+
+Do not commit passwords, OTP values, `.env` files, or scripts that seed a fixed admin OTP. Admin OTPs must be generated and delivered through the `/admin/request-otp` flow.
+
 ### Local validation
 
 ```powershell
@@ -78,6 +113,7 @@ npm test
 node --check config/firebaseAdmin.js
 node --check notificationHelper.js
 node --check server.js
+node --check scripts/fix-admin-login.js
 ```
 
 The helper test intentionally verifies that an unconfigured local environment returns a controlled `not_configured` result. To test a real device, configure Firebase credentials and set `PUSH_TRACE_USER_ID` to one user before running:

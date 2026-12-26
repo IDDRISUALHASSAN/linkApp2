@@ -1,0 +1,4 @@
+[Inquiry] cleanup error: Connection pool for ac-kxfors2-shard-00-02.vdo1oc8.mongodb.net:27017 was cleared because another operation failed with: "read ECONNRESET"
+[Inquiry] cleanup error: Connection pool for ac-kxfors2-shard-00-02.vdo1oc8.mongodb.net:27017 was cleared because another operation failed with: "read ECONNRESET"
+[Inquiry] cleanup error: write ECONNRESET
+[Inquiry] cleanup error: getaddrinfo ENOTFOUND ac-kxfors2-shard-00-02.vdo1oc8.mongodb.net

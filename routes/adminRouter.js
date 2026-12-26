@@ -25,7 +25,16 @@ router.post("/admin/request-otp", authMiddleware, requireRole("admin", "moderato
       await sendSmsOtp(user.PhoneNumber, otp);
     } catch (error) {
       console.error("Admin OTP send failed:", error.message);
-      return res.status(502).json({ success: false, message: "Could not send OTP SMS. Try again." });
+      const missingSmsConfig = [
+        "mNotify API key is not configured",
+        "mNotify SMS sender ID is not configured",
+      ].includes(error.message);
+      return res.status(missingSmsConfig ? 503 : 502).json({
+        success: false,
+        message: missingSmsConfig
+          ? "Admin OTP SMS is not configured. Set MNOTIFY_API_KEY and MNOTIFY_SENDER_ID in the backend environment."
+          : "Could not send OTP SMS. Check the backend's mNotify settings and delivery status, then try again.",
+      });
     }
     user.adminOtp = otp;
     user.adminOtpExpires = new Date(Date.now() + 5 * 60 * 1000);
@@ -589,11 +598,19 @@ router.post("/admin/password-reset-request", async (req, res) => {
       return res.status(404).json({ success: false, message: "you are not registed" });
     }
     const otp = generateOtp();
+    try {
+      await sendSmsOtp(normalizedPhone, otp);
+    } catch (smsError) {
+      console.error("Admin password reset OTP send failed:", smsError.message || smsError);
+      return res.status(502).json({
+        success: false,
+        message: "Could not send password reset OTP. Please try again.",
+      });
+    }
     user.otp = otp;
     user.otpExpires = new Date(Date.now() + 10 * 60 * 1000);
     user.otpPurpose = "password_reset";
     await user.save();
-    await sendSmsOtp(normalizedPhone);
     res.json({ success: true, message: "OTP sent for password reset" });
   } catch (err) {
     res.status(500).json({ success: false, message: "Server error" });
