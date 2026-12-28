@@ -26,6 +26,7 @@ const Message = require("./model/message");
 const User = require("./model/user");
 const { getFcmTokens, sendFcmNotification } = require("./notificationHelper");
 const { normalizePhoneNumber } = require("./services/mnotifyOtp");
+const { findUserByPhoneNumber } = require("./services/phoneNumberLookup");
 
 const app = express();
 
@@ -213,8 +214,12 @@ io.on("connection", (socket) => {
 
     try {
       const [sender, receiver] = await Promise.all([
-        User.findOne({ PhoneNumber: from }).select("_id blockedUsers"),
-        User.findOne({ PhoneNumber: to }).select("_id blockedUsers messagePermission notificationPrefs"),
+        findUserByPhoneNumber(User, from, "_id blockedUsers"),
+        findUserByPhoneNumber(
+          User,
+          to,
+          "_id blockedUsers messagePermission notificationPrefs",
+        ),
       ]);
       if (!sender || !receiver) {
         emitMessageError("Recipient was not found");
@@ -306,7 +311,9 @@ io.on("connection", (socket) => {
         console.log(`[Message] ${to} is actively viewing this chat - skipping push`);
       } else {
         try {
-          const receiver = await User.findOne({ PhoneNumber: to }).select(
+          const receiver = await findUserByPhoneNumber(
+            User,
+            to,
             "_id fcmToken fcmTokens notificationPrefs",
           );
           const pushTokens = getFcmTokens(receiver);

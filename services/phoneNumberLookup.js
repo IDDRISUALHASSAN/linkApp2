@@ -1,6 +1,31 @@
 const { parsePhoneNumberFromString } = require("libphonenumber-js");
 const { normalizePhoneNumber } = require("./mnotifyOtp");
 
+const findUserByPhoneNumber = async (User, phoneNumber, projection = "") => {
+  const normalized = normalizePhoneNumber(phoneNumber);
+  if (!normalized) return null;
+
+  const selectedFields = ["PhoneNumber", projection].filter(Boolean).join(" ");
+  const exactMatch = await User.findOne({ PhoneNumber: normalized })
+    .select(selectedFields)
+    .lean();
+  if (exactMatch) return exactMatch;
+
+  const patterns = buildPhoneNumberMatchPatterns([normalized]);
+  if (!patterns.length) return null;
+
+  const candidates = await User.find({
+    $or: patterns.map((pattern) => ({ PhoneNumber: { $regex: pattern } })),
+  })
+    .select(selectedFields)
+    .lean();
+  const matches = candidates.filter(
+    (candidate) => normalizePhoneNumber(candidate.PhoneNumber) === normalized,
+  );
+
+  return matches.length === 1 ? matches[0] : null;
+};
+
 const buildPhoneNumberMatchPatterns = (phoneNumbers, countryCode) => {
   const digitCandidates = new Set();
 
@@ -30,4 +55,4 @@ const buildPhoneNumberMatchPatterns = (phoneNumbers, countryCode) => {
     .map((digits) => `^\\D*${digits.split("").join("\\D*")}\\D*$`);
 };
 
-module.exports = { buildPhoneNumberMatchPatterns };
+module.exports = { buildPhoneNumberMatchPatterns, findUserByPhoneNumber };

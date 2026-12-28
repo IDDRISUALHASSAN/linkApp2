@@ -15,7 +15,10 @@ const {
   verifyOtp,
   normalizePhoneNumber,
 } = require("../services/mnotifyOtp");
-const { buildPhoneNumberMatchPatterns } = require("../services/phoneNumberLookup");
+const {
+  buildPhoneNumberMatchPatterns,
+  findUserByPhoneNumber,
+} = require("../services/phoneNumberLookup");
 const message = require("../model/message");
 const { time } = require("console");
 const {
@@ -884,9 +887,11 @@ router.post(
           .json({ success: false, message: "A valid receiver is required" });
       }
       const from = normalizePhoneNumber(senderUser.PhoneNumber);
-      const receiverUser = await User.findOne({ PhoneNumber: to })
-        .select("_id blockedUsers messagePermission")
-        .lean();
+      const receiverUser = await findUserByPhoneNumber(
+        User,
+        to,
+        "_id blockedUsers messagePermission",
+      );
       if (!receiverUser) {
         cleanupUpload();
         return res
@@ -985,7 +990,9 @@ router.post(
 
       if (!recipientIsViewingChat) {
         try {
-          const receiver = await User.findOne({ PhoneNumber: to }).select(
+          const receiver = await findUserByPhoneNumber(
+            User,
+            to,
             "_id fcmToken fcmTokens notificationPrefs",
           );
           const pushTokens = getFcmTokens(receiver);
