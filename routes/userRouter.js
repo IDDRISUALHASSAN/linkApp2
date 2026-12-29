@@ -922,11 +922,21 @@ router.post(
           return res.status(403).json({ success: false, message: "Not allowed" });
         }
         if (perm === "followers") {
-          const Follow = require("../model/follow");
-          const follows = await Follow.findOne({ follower: senderUser._id, following: receiverUser._id }).lean();
-          if (!follows) {
-            cleanupUpload();
-            return res.status(403).json({ success: false, message: "Not allowed" });
+          // Existing conversations always allow replies — the permission only
+          // gates starting a NEW chat.
+          const hasHistory = await Message.exists({
+            $or: [
+              { from, to },
+              { from: to, to: from },
+            ],
+          });
+          if (!hasHistory) {
+            const Follow = require("../model/follow");
+            const follows = await Follow.findOne({ follower: senderUser._id, following: receiverUser._id }).lean();
+            if (!follows) {
+              cleanupUpload();
+              return res.status(403).json({ success: false, message: "Not allowed" });
+            }
           }
         }
       }

@@ -238,11 +238,21 @@ io.on("connection", (socket) => {
         return;
       }
       if (perm === "followers") {
-        const Follow = require("./model/follow");
-        const follows = await Follow.findOne({ follower: sender._id, following: receiver._id }).lean();
-        if (!follows) {
-          emitMessageError("Follow this user before sending a message");
-          return;
+        // Existing conversations always allow replies — the permission only
+        // gates starting a NEW chat.
+        const hasHistory = await Message.exists({
+          $or: [
+            { from, to },
+            { from: to, to: from },
+          ],
+        });
+        if (!hasHistory) {
+          const Follow = require("./model/follow");
+          const follows = await Follow.findOne({ follower: sender._id, following: receiver._id }).lean();
+          if (!follows) {
+            emitMessageError("Follow this user before sending a message");
+            return;
+          }
         }
       }
     } catch (error) {
