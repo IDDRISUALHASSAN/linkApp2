@@ -1046,6 +1046,73 @@ router.post(
 
 // GET /messages/:messageId/download â€” generate a proper Cloudinary download URL
 router.get(
+  "/messages/:messageId/preview",
+  authMiddleware,
+  rateLimit(60 * 1000, 60),
+  async (req, res) => {
+    try {
+      const message = await Message.findById(req.params.messageId);
+      if (!message) {
+        return res.status(404).json({ success: false, message: "Message not found" });
+      }
+
+      const user = await User.findById(req.userId).select("PhoneNumber");
+      if (!user) {
+        return res.status(404).json({ success: false, message: "User not found" });
+      }
+      if (message.from !== user.PhoneNumber && message.to !== user.PhoneNumber) {
+        return res.status(403).json({ success: false, message: "Unauthorized" });
+      }
+
+      const isVideo =
+        message.cloudinaryResourceType === "video" ||
+        message.fileType?.startsWith("video/");
+      if (!isVideo) {
+        return res.status(415).json({ success: false, message: "Message is not a video" });
+      }
+
+      let publicId = message.cloudinaryPublicId;
+      let version;
+      if (message.fileUrl) {
+        const url = new URL(message.fileUrl);
+        const segments = url.pathname.split("/").filter(Boolean);
+        const uploadIndex = segments.indexOf("upload");
+        if (uploadIndex > 0 && segments[uploadIndex - 1] === "video") {
+          const assetSegments = segments.slice(uploadIndex + 1);
+          if (assetSegments[0]?.includes(",")) assetSegments.shift();
+          const versionMatch = assetSegments[0]?.match(/^v(\d+)$/);
+          if (versionMatch) {
+            version = versionMatch[1];
+            assetSegments.shift();
+          }
+          if (!publicId && assetSegments.length) {
+            const lastSegment = assetSegments.pop().replace(/\.[^/.]+$/, "");
+            publicId = [...assetSegments, lastSegment].join("/");
+          }
+        }
+      }
+
+      if (!publicId) {
+        return res.status(404).json({ success: false, message: "Video source not found" });
+      }
+
+      const previewUrl = cloudinary.url(publicId, {
+        resource_type: "video",
+        format: "mp4",
+        transformation: [{ video_codec: "h264", audio_codec: "aac" }],
+        secure: true,
+        ...(version ? { version } : { force_version: false }),
+      });
+
+      return res.json({ success: true, previewUrl });
+    } catch (err) {
+      console.error("Video preview URL error:", err);
+      return res.status(500).json({ success: false, message: "Could not prepare video preview" });
+    }
+  },
+);
+
+router.get(
   "/messages/:messageId/download",
   authMiddleware,
   rateLimit(60 * 1000, 60),
