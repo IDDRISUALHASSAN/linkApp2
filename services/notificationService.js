@@ -1,6 +1,9 @@
 const User = require("../model/user");
 const Notification = require("../model/notification");
-const { getFcmTokens, sendFcmNotification } = require("../notificationHelper");
+const {
+  collectExpoPushTokens,
+  sendPushNotification,
+} = require("./push");
 
 const buildNotificationTitle = (senderName) => senderName || "Someone";
 
@@ -36,7 +39,7 @@ const emitSocketNotification = (io, userId, payload) => {
   io.to(String(userId)).emit("notification", payload);
 };
 
-const collectRecipientPushTokens = (user) => getFcmTokens(user);
+const collectRecipientPushTokens = (user) => collectExpoPushTokens(user);
 
 const isNotificationAllowed = (recipient, type) => {
   const prefs = recipient?.notificationPrefs || {};
@@ -61,7 +64,7 @@ const createAndSendNotification = async ({
 
   const [recipient, sender] = await Promise.all([
     User.findById(recipientId)
-      .select("notificationPrefs fcmToken fcmTokens blockedUsers")
+      .select("notificationPrefs expoPushToken expoPushTokens blockedUsers")
       .lean(),
     User.findById(senderId).select("name profilePic blockedUsers").lean(),
   ]);
@@ -109,19 +112,26 @@ const createAndSendNotification = async ({
 
   const tokens = collectRecipientPushTokens(recipient);
   if (tokens.length > 0) {
-    const result = await sendFcmNotification(
-      tokens,
-      buildNotificationTitle(sender.name),
-      buildNotificationBody(type, text),
-      {
-        type,
-        userId: senderId?.toString(),
-        videoId: videoId?.toString(),
-        commentId: commentId?.toString(),
-      },
-      { userId: recipientId },
-    );
-    console.log(`[Push] ${type} notification to ${recipientId}:`, result.delivery);
+    try {
+      const result = await sendPushNotification(
+        tokens,
+        buildNotificationTitle(sender.name),
+        buildNotificationBody(type, text),
+        {
+          type,
+          userId: senderId?.toString(),
+          videoId: videoId?.toString(),
+          commentId: commentId?.toString(),
+        },
+        { userId: recipientId },
+      );
+      console.log(`[Push] ${type} notification to ${recipientId}:`, result.delivery);
+    } catch (pushError) {
+      console.error(
+        `[Push] ${type} notification to ${recipientId} failed:`,
+        pushError.message || pushError,
+      );
+    }
   }
 
   return notification;

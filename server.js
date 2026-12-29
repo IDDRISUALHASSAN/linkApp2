@@ -24,7 +24,7 @@ const reportRouter = require("./routes/reportRouter");
 const { router: inquiryRouter, startInquiryCleanup } = require("./routes/inquiryRouter");
 const Message = require("./model/message");
 const User = require("./model/user");
-const { getFcmTokens, sendFcmNotification } = require("./notificationHelper");
+const { sendPushToUser } = require("./services/push");
 const { normalizePhoneNumber } = require("./services/mnotifyOtp");
 const { findUserByPhoneNumber } = require("./services/phoneNumberLookup");
 
@@ -314,21 +314,22 @@ io.on("connection", (socket) => {
           const receiver = await findUserByPhoneNumber(
             User,
             to,
-            "_id fcmToken fcmTokens notificationPrefs",
+            "_id expoPushToken expoPushTokens notificationPrefs",
           );
-          const pushTokens = getFcmTokens(receiver);
           const prefs = receiver?.notificationPrefs || {};
           if (prefs.all === false || prefs.messages === false) {
             console.log(`[Message] Push disabled by preferences for ${to}`);
-          } else if (pushTokens.length > 0) {
-            const fcmResponse = await sendFcmNotification(
-              pushTokens,
+          } else if (receiver?._id) {
+            const pushResult = await sendPushToUser(
+              receiver._id,
               "New message",
               "You have a new message",
               { type: "chat_message", from, to, senderId: from },
-              { userId: receiver._id },
             );
-            console.log(`[Message] Push result for ${to}:`, fcmResponse);
+            console.log(
+              `[Message] Push result for ${to}:`,
+              pushResult ? pushResult.delivery : "no_push_token",
+            );
           }
         } catch (pushError) {
           console.error(`[Message] Push failed for ${to}:`, pushError.message || pushError);

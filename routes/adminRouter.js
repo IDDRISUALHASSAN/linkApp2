@@ -10,7 +10,7 @@ const Video = require("../model/video");
 const Comment = require("../model/comment");
 const Report = require("../model/report");
 const AuditLog = require("../model/auditLog");
-const { getFcmTokens, sendFcmNotification } = require("../notificationHelper");
+const { sendPushNotification, collectExpoPushTokens } = require("../services/push");
 const { isFirebaseConfigured } = require("../config/firebaseAdmin");
 const { sendSmsOtp, verifyOtp, generateOtp } = require("../services/mnotifyOtp");
 const router = express.Router();
@@ -150,10 +150,12 @@ const audit = async (req, action, targetType, targetId, reason = "") => {
 // Helper: notify user
 const notifyUser = async (userId, title, body) => {
   try {
-    const user = await User.findById(userId).select("fcmToken fcmTokens").lean();
+    const user = await User.findById(userId)
+      .select("expoPushToken expoPushTokens")
+      .lean();
     if (!user) return;
-    const tokens = [...(user.fcmTokens || []), user.fcmToken].filter(Boolean);
-    if (tokens.length) await sendFcmNotification(tokens, title, body, { type: "moderation" });
+    const tokens = collectExpoPushTokens(user);
+    if (tokens.length) await sendPushNotification(tokens, title, body, { type: "moderation" });
   } catch (e) {
     console.error("Notify failed:", e.message);
   }
@@ -503,16 +505,18 @@ router.post("/admin/broadcast", requireRole("admin"), async (req, res) => {
     const { title, body, confirm } = req.body;
     if (confirm !== true) return res.status(400).json({ success: false, message: "confirm flag required" });
     if (!title || !body) return res.status(400).json({ success: false, message: "title and body required" });
-    const users = await User.find({ status: "active" }).select("fcmToken fcmTokens").lean();
+    const users = await User.find({ status: "active" })
+      .select("expoPushToken expoPushTokens")
+      .lean();
     const allTokens = [];
-    for (const u of users) allTokens.push(...(u.fcmTokens || []), u.fcmToken);
-    const tokens = [...new Set(allTokens.filter(Boolean))];
-    // Batch send
+    for (const u of users) allTokens.push(...collectExpoPushTokens(u));
+    const tokens = [...new Set(allTokens)];
+    // Batch send (services/push.js chunks internally too; this spreads load)
     const batchSize = 500;
     let sent = 0;
     for (let i = 0; i < tokens.length; i += batchSize) {
       const batch = tokens.slice(i, i + batchSize);
-      const r = await sendFcmNotification(batch, title, body, { type: "broadcast" });
+      const r = await sendPushNotification(batch, title, body, { type: "broadcast" });
       sent += r.accepted || 0;
     }
     await audit(req, "broadcast", "broadcast", "all", title);

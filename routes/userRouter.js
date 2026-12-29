@@ -23,9 +23,12 @@ const message = require("../model/message");
 const { time } = require("console");
 const {
   clearFcmToken,
-  getFcmTokens,
-  sendFcmNotification,
 } = require("../notificationHelper");
+const {
+  collectExpoPushTokens,
+  sendPushNotification,
+  sendPushToUser,
+} = require("../services/push");
 
 let pendingUsers = {};
 const router = express.Router();
@@ -993,24 +996,25 @@ router.post(
           const receiver = await findUserByPhoneNumber(
             User,
             to,
-            "_id fcmToken fcmTokens notificationPrefs",
+            "_id expoPushToken expoPushTokens notificationPrefs",
           );
-          const pushTokens = getFcmTokens(receiver);
           const prefs = receiver?.notificationPrefs || {};
           if (prefs.all === false || prefs.messages === false) {
             console.log(`[File] Push disabled by preferences for ${to}`);
-          } else if (pushTokens.length > 0) {
+          } else if (receiver?._id) {
             console.log(`[File] Sending push notification to ${to}`);
-            const fcmResponse = await sendFcmNotification(
-              pushTokens,
+            const pushResult = await sendPushToUser(
+              receiver._id,
               "New file",
               "You received a new file",
               { type: "file_message", from, to, senderId: from },
-              { userId: receiver._id },
             );
-            console.log(`[File] Push result for ${to}:`, fcmResponse);
+            console.log(
+              `[File] Push result for ${to}:`,
+              pushResult ? pushResult.delivery : "no_push_token",
+            );
           } else {
-            console.log(`[File] No FCM token stored for ${to} â€” push skipped`);
+            console.log(`[File] No push token stored for ${to} — push skipped`);
           }
         } catch (pushError) {
           console.error(`[File] Push failed for ${to}:`, pushError.message || pushError);
@@ -1293,7 +1297,7 @@ router.get("/", (req, res) => {
 });
 
 const getFcmTokenFromBody = (body = {}) => {
-  const token = body.fcmToken || body.token;
+  const token = body.expoPushToken || body.fcmToken || body.token;
   return typeof token === "string" ? token.trim() : "";
 };
 
@@ -1303,24 +1307,24 @@ const registerFcmToken = async (req, res) => {
     if (!token || token.length > 4096) {
       return res.status(400).json({
         success: false,
-        message: "A valid FCM token is required",
+        message: "A valid Expo push token is required",
       });
     }
 
     const result = await User.updateOne(
       { _id: req.userId },
       {
-        $set: { fcmToken: token },
-        $addToSet: { fcmTokens: token },
+        $set: { expoPushToken: token },
+        $addToSet: { expoPushTokens: token },
       },
     );
     if (result.matchedCount !== 1) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
-    res.json({ success: true, message: "FCM token saved" });
+    res.json({ success: true, message: "Push token saved" });
   } catch (error) {
-    console.error("Register FCM token error:", error);
+    console.error("Register push token error:", error);
     res.status(500).json({ success: false, message: "Server error" });
   }
 };
@@ -1335,37 +1339,42 @@ router.delete("/push-token", authMiddleware, pushTokenLimiter, async (req, res) 
   try {
     const token = getFcmTokenFromBody(req.body);
     if (!token) {
-      return res.status(400).json({ success: false, message: "FCM token is required" });
+      return res.status(400).json({ success: false, message: "Push token is required" });
     }
 
     await clearFcmToken(token, req.userId);
-    res.json({ success: true, message: "FCM token removed" });
+    // Also remove from the canonical expo token list if present.
+    await User.updateOne({ _id: req.userId }, { $pull: { expoPushTokens: token } });
+    await User.updateOne(
+      { _id: req.userId, expoPushToken: token },
+      { $set: { expoPushToken: "" } },
+    );
+    res.json({ success: true, message: "Push token removed" });
   } catch (error) {
     console.error("Remove FCM token error:", error);
     res.status(500).json({ success: false, message: "Server error" });
   }
 });
 
-// Send a test push only to a token owned by the authenticated user.
+// Send a test push only to the tokens owned by the authenticated user.
+// Goes through the unified services/push.js (Expo) pipeline.
 router.post("/send-notification", authMiddleware, pushTokenLimiter, async (req, res) => {
   try {
     const { title, body, data } = req.body || {};
-    const token = getFcmTokenFromBody(req.body);
-    if (!token) {
-      return res.status(400).json({ success: false, message: "FCM token is required" });
-    }
 
-    const user = await User.findById(req.userId).select("fcmToken fcmTokens").lean();
-    const registeredTokens = getFcmTokens(user);
-    if (!registeredTokens.includes(token)) {
-      return res.status(403).json({
+    const user = await User.findById(req.userId)
+      .select("expoPushToken expoPushTokens")
+      .lean();
+    const tokens = collectExpoPushTokens(user);
+    if (tokens.length === 0) {
+      return res.status(400).json({
         success: false,
-        message: "Token is not registered to the authenticated user",
+        message: "No valid Expo push token registered for this user",
       });
     }
 
-    const result = await sendFcmNotification(
-      token,
+    const result = await sendPushNotification(
+      tokens,
       title || "New notification",
       body || "You have a new notification",
       data || {},

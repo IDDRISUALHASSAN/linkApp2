@@ -9,7 +9,7 @@ const {
   InquiryMessage,
   INQUIRY_CONFIG,
 } = require("../model/inquiry");
-const { getFcmTokens, sendFcmNotification } = require("../notificationHelper");
+const { sendPushNotification, collectExpoPushTokens } = require("../services/push");
 
 const router = express.Router();
 
@@ -144,7 +144,7 @@ router.post(
 
       const [recipient, sender] = await Promise.all([
         User.findById(targetId).select(
-          "_id name blockedUsers inquiryPermission notificationPrefs fcmToken fcmTokens",
+          "_id name blockedUsers inquiryPermission notificationPrefs expoPushToken expoPushTokens",
         ),
         User.findById(req.userId).select("_id blockedUsers"),
       ]);
@@ -242,9 +242,9 @@ router.post(
       if (isNewThread || (thread.status === "pending" && thread.initiatorMessageCount === 1)) {
         const prefs = recipient.notificationPrefs || {};
         const inquiriesOn = prefs.all !== false && prefs.inquiries !== false;
-        const pushTokens = getFcmTokens(recipient);
+        const pushTokens = collectExpoPushTokens(recipient);
         if (inquiriesOn && pushTokens.length > 0) {
-          sendFcmNotification(
+          sendPushNotification(
             pushTokens,
             "New inquiry",
             "You have a new inquiry",

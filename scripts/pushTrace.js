@@ -1,10 +1,13 @@
-// Send one explicit FCM trace push. This script intentionally refuses to broadcast.
+// Send one explicit push trace via services/push.js (Expo). Refuses to broadcast.
 require("dotenv").config();
 require("dns").setServers(["8.8.8.8", "1.1.1.1"]);
 const mongoose = require("mongoose");
 const User = require("../model/user");
 const Notification = require("../model/notification");
-const { getFcmTokens, sendFcmNotification } = require("../notificationHelper");
+const {
+  collectExpoPushTokens,
+  sendPushNotification,
+} = require("../services/push");
 
 const run = async () => {
   const userId = process.env.PUSH_TRACE_USER_ID;
@@ -14,11 +17,11 @@ const run = async () => {
 
   await mongoose.connect(process.env.MONGO_URI);
   const user = await User.findById(userId)
-    .select("name PhoneNumber fcmToken fcmTokens notificationPrefs online lastSeen")
+    .select("name PhoneNumber expoPushToken expoPushTokens notificationPrefs online lastSeen")
     .lean();
   if (!user) throw new Error("Trace user not found");
 
-  const tokens = getFcmTokens(user);
+  const tokens = collectExpoPushTokens(user);
   console.log({
     userId: String(user._id),
     online: user.online,
@@ -27,16 +30,16 @@ const run = async () => {
   });
 
   if (tokens.length === 0) {
-    console.log("No FCM tokens registered for this user");
+    console.log("No Expo push tokens registered for this user");
   } else {
-    const result = await sendFcmNotification(
+    const result = await sendPushNotification(
       tokens,
       "Trace test",
       "Push trace ping",
       { type: "trace_test" },
       { userId: user._id },
     );
-    console.log("FCM result:", result);
+    console.log("Push result:", result);
   }
 
   console.log(`Total notifications stored: ${await Notification.countDocuments({})}`);
