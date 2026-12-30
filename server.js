@@ -12,6 +12,7 @@ require("dotenv").config();
 
 const { Server } = require("socket.io");
 const socketAuth = require("./middleware/socketAuth");
+const { attachGroupSocketHandlers } = require("./services/groupSocketService");
 
 const userRouter = require("./routes/userRouter");
 const videoRouter = require("./routes/videoRouter");
@@ -19,6 +20,7 @@ const followRouter = require("./routes/followRouter");
 const notificationRouter = require("./routes/notificationRouter");
 const commentRouter = require("./routes/commentRouter");
 const settingsRouter = require("./routes/settingsRouter");
+const groupRouter = require("./routes/groupRouter");
 const adminRouter = require("./routes/adminRouter");
 const reportRouter = require("./routes/reportRouter");
 const { router: inquiryRouter, startInquiryCleanup } = require("./routes/inquiryRouter");
@@ -61,6 +63,7 @@ app.use("/", commentRouter);
 app.use("/", followRouter);
 app.use("/", notificationRouter);
 app.use("/", settingsRouter);
+app.use("/", groupRouter);
 app.use("/", adminRouter);
 app.use("/", reportRouter);
 app.use("/", inquiryRouter);
@@ -74,6 +77,7 @@ const io = new Server(server, {
   pingTimeout: 60000,
 });
 io.use(socketAuth);
+attachGroupSocketHandlers(io);
 
 //attached globally
 app.set("io", io);
@@ -330,11 +334,13 @@ io.on("connection", (socket) => {
           if (prefs.all === false || prefs.messages === false) {
             console.log(`[Message] Push disabled by preferences for ${to}`);
           } else if (receiver?._id) {
+            const senderUser = await User.findById(sender._id).select("name username");
+            const senderName = senderUser?.name || senderUser?.username || from;
             const pushResult = await sendPushToUser(
               receiver._id,
-              "New message",
-              "You have a new message",
-              { type: "chat_message", from, to, senderId: from },
+              senderName,
+              trimmedText || "Sent you a message",
+              { type: "chat_message", from, to, senderId: String(sender._id) },
             );
             console.log(
               `[Message] Push result for ${to}:`,
