@@ -2,6 +2,7 @@ const crypto = require("crypto");
 const mongoose = require("mongoose");
 const Group = require("../model/group");
 const GroupMember = require("../model/groupMember");
+const GroupMessage = require("../model/groupMessage");
 const GroupInvitation = require("../model/groupInvitation");
 const GroupJoinRequest = require("../model/groupJoinRequest");
 const User = require("../model/user");
