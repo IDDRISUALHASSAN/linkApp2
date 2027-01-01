@@ -9,6 +9,9 @@ const groupInvitationSchema = new mongoose.Schema(
       index: true,
     },
     tokenHash: { type: String, required: true, unique: true, select: false },
+    tokenCiphertext: { type: String, default: "", select: false },
+    tokenIv: { type: String, default: "", select: false },
+    tokenTag: { type: String, default: "", select: false },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -24,6 +27,14 @@ const groupInvitationSchema = new mongoose.Schema(
 );
 
 groupInvitationSchema.index({ group: 1, active: 1, createdAt: -1 });
+groupInvitationSchema.index(
+  { group: 1, active: 1 },
+  {
+    unique: true,
+    name: "one_active_group_invitation",
+    partialFilterExpression: { active: true },
+  },
+);
 groupInvitationSchema.index(
   { expiresAt: 1 },
   {

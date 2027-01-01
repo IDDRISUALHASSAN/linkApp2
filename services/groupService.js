@@ -15,6 +15,10 @@ const MAX_DESCRIPTION_LENGTH = 1000;
 const MAX_INVITATION_LIFETIME_MS = 365 * 24 * 60 * 60 * 1000;
 const GROUP_INVITE_BASE_URL =
   process.env.GROUP_INVITE_BASE_URL || "https://linkapp.app/groups/join";
+const INVITE_ENCRYPTION_KEY = crypto
+  .createHash("sha256")
+  .update(process.env.GROUP_INVITE_ENCRYPTION_KEY || process.env.JWT_SECRET || "linkapp-group-invitations")
+  .digest();
 
 const SETTING_VALUES = {
   editInfo: ["everyone", "admins"],
@@ -172,15 +176,62 @@ const serializeInvitation = (invitation, includeToken = false, rawToken = null) 
   maxUses: invitation.maxUses ?? null,
   uses: invitation.uses || 0,
   active: invitation.active === true,
+  tokenAvailable: Boolean(includeToken && rawToken && invitation.active === true),
   revokedAt: invitation.revokedAt || null,
   createdAt: invitation.createdAt,
-  ...(includeToken && rawToken
+  ...(includeToken && rawToken && invitation.active === true
     ? {
         token: rawToken,
         inviteUrl: `${GROUP_INVITE_BASE_URL.replace(/\/$/, "")}/${rawToken}`,
       }
     : {}),
 });
+
+const encryptInvitationToken = (rawToken) => {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", INVITE_ENCRYPTION_KEY, iv);
+  const ciphertext = Buffer.concat([cipher.update(rawToken, "utf8"), cipher.final()]);
+  return {
+    tokenCiphertext: ciphertext.toString("base64url"),
+    tokenIv: iv.toString("base64url"),
+    tokenTag: cipher.getAuthTag().toString("base64url"),
+  };
+};
+
+const decryptInvitationToken = (invitation) => {
+  if (!invitation?.tokenCiphertext || !invitation?.tokenIv || !invitation?.tokenTag) return null;
+  try {
+    const decipher = crypto.createDecipheriv(
+      "aes-256-gcm",
+      INVITE_ENCRYPTION_KEY,
+      Buffer.from(invitation.tokenIv, "base64url"),
+    );
+    decipher.setAuthTag(Buffer.from(invitation.tokenTag, "base64url"));
+    return Buffer.concat([
+      decipher.update(Buffer.from(invitation.tokenCiphertext, "base64url")),
+      decipher.final(),
+    ]).toString("utf8");
+  } catch {
+    return null;
+  }
+};
+
+const invitationFields = "+tokenCiphertext +tokenIv +tokenTag";
+
+const getActiveInvitation = async (groupId) => {
+  const invitation = await GroupInvitation.findOne({ group: groupId, active: true })
+    .select(invitationFields)
+    .sort({ createdAt: -1 });
+  if (!invitation) return null;
+  if (invitation.expiresAt && invitation.expiresAt <= now()) {
+    await GroupInvitation.updateOne(
+      { _id: invitation._id, active: true },
+      { $set: { active: false, revokedAt: now() } },
+    );
+    return null;
+  }
+  return invitation;
+};
 
 const serializeJoinRequest = (request) => ({
   _id: request._id,
@@ -340,7 +391,7 @@ const getGroupDetails = async (groupId, userId) => {
 
 const updateGroupInfo = async (groupId, userId, patch = {}) => {
   const { group, membership } = await requireGroupContext(groupId, userId);
-  if (group.settings.editInfo === "admins") requireRole(membership, "admin");
+  if ((group.settings?.editInfo || "admins") === "admins") requireRole(membership, "admin");
 
   const updates = {};
   if (patch.name !== undefined) {
@@ -374,7 +425,7 @@ const updateGroupSettings = async (groupId, userId, patch) => {
 
 const addMembers = async (groupId, userId, memberIds) => {
   const { group, membership } = await requireGroupContext(groupId, userId);
-  if (group.settings.addMembers === "admins") requireRole(membership, "admin");
+  if ((group.settings?.addMembers || "admins") === "admins") requireRole(membership, "admin");
 
   const ids = ensureObjectIds(memberIds, "member IDs");
   if (!ids.length) throw new GroupServiceError(400, "At least one member ID is required", "MEMBERS_REQUIRED");
@@ -515,7 +566,7 @@ const getInvitationForJoin = async (rawToken) => {
     throw new GroupServiceError(404, "Invitation link is invalid or expired", "INVITATION_INVALID");
   }
   const group = await Group.findOne({ _id: invitation.group, status: "active" });
-  if (!group || !group.settings.invitationsEnabled) {
+  if (!group || group.settings?.invitationsEnabled === false) {
     throw new GroupServiceError(410, "This invitation is no longer available", "INVITATION_UNAVAILABLE");
   }
   if (
@@ -531,8 +582,23 @@ const getInvitationForJoin = async (rawToken) => {
 const createInvitation = async (groupId, userId, { expiresAt = null, maxUses = null } = {}) => {
   const { group, membership } = await requireGroupContext(groupId, userId);
   requireRole(membership, "admin");
-  if (!group.settings.invitationsEnabled) {
+  if (group.settings?.invitationsEnabled === false) {
     throw new GroupServiceError(403, "Group invitations are disabled", "INVITATIONS_DISABLED");
+  }
+
+  const existing = await getActiveInvitation(group._id);
+  if (existing) {
+    const existingToken = decryptInvitationToken(existing);
+    if (existingToken) {
+      return {
+        invitation: serializeInvitation(existing, true, existingToken),
+        existing: true,
+      };
+    }
+    await GroupInvitation.updateOne(
+      { _id: existing._id, active: true },
+      { $set: { active: false, revokedAt: now() } },
+    );
   }
 
   let normalizedExpiry = null;
@@ -555,25 +621,39 @@ const createInvitation = async (groupId, userId, { expiresAt = null, maxUses = n
   }
 
   const rawToken = crypto.randomBytes(32).toString("base64url");
-  const invitation = await GroupInvitation.create({
-    group: group._id,
-    tokenHash: hashInvitationToken(rawToken),
-    createdBy: userId,
-    expiresAt: normalizedExpiry,
-    maxUses: normalizedMaxUses,
-    uses: 0,
-    active: true,
-  });
-  return serializeInvitation(invitation, true, rawToken);
+  try {
+    const invitation = await GroupInvitation.create({
+      group: group._id,
+      tokenHash: hashInvitationToken(rawToken),
+      ...encryptInvitationToken(rawToken),
+      createdBy: userId,
+      expiresAt: normalizedExpiry,
+      maxUses: normalizedMaxUses,
+      uses: 0,
+      active: true,
+    });
+    return { invitation: serializeInvitation(invitation, true, rawToken), existing: false };
+  } catch (error) {
+    if (error?.code !== 11000) throw error;
+    const winner = await getActiveInvitation(group._id);
+    if (!winner) throw error;
+    return {
+      invitation: serializeInvitation(winner, true, decryptInvitationToken(winner)),
+      existing: true,
+    };
+  }
 };
 
 const listInvitations = async (groupId, userId) => {
   const { group, membership } = await requireGroupContext(groupId, userId);
   requireRole(membership, "admin");
   const invitations = await GroupInvitation.find({ group: group._id })
+    .select(invitationFields)
     .sort({ createdAt: -1 })
     .lean();
-  return invitations.map((invitation) => serializeInvitation(invitation));
+  return invitations.map((invitation) =>
+    serializeInvitation(invitation, invitation.active === true, decryptInvitationToken(invitation)),
+  );
 };
 
 const revokeInvitation = async (groupId, userId, invitationId) => {
@@ -601,7 +681,7 @@ const previewInvitation = async (rawToken) => {
       description: group.description || "",
       picture: group.picture,
       memberCount: group.memberCount || 0,
-      requiresApproval: group.settings.approveNewMembers === true,
+      requiresApproval: group.settings?.approveNewMembers === true,
     },
   };
 };
@@ -628,7 +708,7 @@ const joinByInvitation = async (rawToken, userId) => {
     throw new GroupServiceError(403, "You cannot join this group", "MEMBERSHIP_BLOCKED");
   }
 
-  if (group.settings.approveNewMembers) {
+  if (group.settings?.approveNewMembers === true) {
     const pending = await GroupJoinRequest.findOne({ group: group._id, user: userId, status: "pending" });
     if (pending) {
       return {

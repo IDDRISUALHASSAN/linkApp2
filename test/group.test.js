@@ -105,8 +105,15 @@ test("invitation and join request schemas enforce lifecycle values", () => {
   assert.equal(GroupInvitation.schema.path("maxUses").options.min, 1);
   assert.equal(GroupInvitation.schema.path("uses").options.min, 0);
 
+  assert.equal(GroupInvitation.schema.path("tokenCiphertext").options.select, false);
+  assert.equal(GroupInvitation.schema.path("tokenIv").options.select, false);
+  assert.equal(GroupInvitation.schema.path("tokenTag").options.select, false);
   const invitationIndexes = GroupInvitation.schema.indexes();
   assert.ok(invitationIndexes.some(([fields, options]) => fields.tokenHash === 1 && options.unique === true));
+  assert.ok(invitationIndexes.some(([fields, options]) =>
+    fields.group === 1 && fields.active === 1 && options.unique === true &&
+    options.partialFilterExpression.active === true,
+  ));
 
   const requestIndexes = GroupJoinRequest.schema.indexes();
   assert.ok(requestIndexes.some(([fields, options]) =>

@@ -33,6 +33,7 @@ const {
 const {
   createGroupUploadMiddleware,
   authorizeGroupAttachmentUpload,
+  authorizeGroupPictureUpload,
   uploadGroupAttachment,
   uploadGroupPicture,
   getGroupAttachmentDownload,
@@ -306,11 +307,11 @@ router.delete("/groups/:groupId/admins/:userId", auth, groupWriteLimiter, requir
 
 router.post("/groups/:groupId/invitations", auth, invitationLimiter, requireGroupId, async (req, res) => {
   try {
-    const invitation = await createInvitation(req.params.groupId, req.userId, {
+    const result = await createInvitation(req.params.groupId, req.userId, {
       expiresAt: req.body?.expiresAt,
       maxUses: req.body?.maxUses,
     });
-    return res.status(201).json({ success: true, invitation });
+    return res.status(result.existing ? 200 : 201).json({ success: true, ...result });
   } catch (error) {
     return sendError(res, error);
   }
@@ -396,6 +397,7 @@ router.post(
   auth,
   groupWriteLimiter,
   requireGroupId,
+  authorizeGroupPictureUpload,
   createGroupUploadMiddleware("file"),
   uploadGroupPicture,
 );

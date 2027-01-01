@@ -7,6 +7,7 @@ const {
   requireGroupContext,
   requireRole,
 } = require("../services/groupService");
+const { createGroupSystemMessage } = require("../services/groupSocketService");
 
 const IMAGE_SIZE_LIMIT = 10 * 1024 * 1024;
 const VIDEO_SIZE_LIMIT = 50 * 1024 * 1024;
@@ -148,6 +149,19 @@ const authorizeGroupAttachmentUpload = async (req, res, next) => {
   }
 };
 
+const authorizeGroupPictureUpload = async (req, res, next) => {
+  try {
+    const context = await requireGroupContext(req.params.groupId, req.userId);
+    if ((context.group.settings?.editInfo || "admins") === "admins") {
+      requireRole(context.membership, "admin");
+    }
+    req.groupPictureContext = context;
+    next();
+  } catch (error) {
+    sendGroupMediaError(res, error);
+  }
+};
+
 const detectKind = (mimeType) => {
   if (IMAGE_MIME.includes(mimeType)) return "image";
   if (VIDEO_MIME.includes(mimeType)) return "video";
@@ -211,8 +225,8 @@ const uploadGroupPicture = async (req, res) => {
   let uploadedPublicId = null;
   try {
     const groupId = req.params.groupId;
-    const { group, membership } = await requireGroupContext(groupId, req.userId);
-    if (group.settings.editInfo === "admins") requireRole(membership, "admin");
+    const { group, membership } = req.groupPictureContext || await requireGroupContext(groupId, req.userId);
+    if ((group.settings?.editInfo || "admins") === "admins") requireRole(membership, "admin");
     if (!req.file) return res.status(400).json({ success: false, message: "An image file is required" });
     if (!IMAGE_MIME.includes(req.file.mimetype)) return res.status(415).json({ success: false, message: "Only image files are allowed" });
     if (req.file.size > IMAGE_SIZE_LIMIT) return res.status(413).json({ success: false, message: "Group picture is too large" });
@@ -224,9 +238,25 @@ const uploadGroupPicture = async (req, res) => {
     });
     uploadedPublicId = result.public_id;
     const previousId = group.picture?.publicId;
-    if (previousId && previousId !== uploadedPublicId) cloudinary.uploader.destroy(previousId, { resource_type: "image" }).catch(() => {});
     group.picture = { url: result.secure_url, publicId: result.public_id, resourceType: "image" };
     await group.save();
+    if (previousId && previousId !== uploadedPublicId) {
+      cloudinary.uploader.destroy(previousId, { resource_type: "image" }).catch(() => {});
+    }
+    const io = req.app.get("io");
+    if (io) {
+      try {
+        await createGroupSystemMessage({
+          io,
+          groupId: group._id,
+          actorId: req.userId,
+          eventType: "group_picture_changed",
+          text: "The group picture was changed",
+        });
+      } catch (eventError) {
+        console.error("Group picture system event failed:", eventError.message || eventError);
+      }
+    }
     return res.json({ success: true, picture: group.picture });
   } catch (error) {
     if (uploadedPublicId) cloudinary.uploader.destroy(uploadedPublicId, { resource_type: "image" }).catch(() => {});
@@ -302,6 +332,7 @@ module.exports = {
   getGroupUpload,
   createGroupUploadMiddleware,
   authorizeGroupAttachmentUpload,
+  authorizeGroupPictureUpload,
   uploadGroupAttachment,
   uploadGroupPicture,
   getGroupAttachmentDownload,
