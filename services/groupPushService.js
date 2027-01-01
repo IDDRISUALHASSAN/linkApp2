@@ -31,6 +31,7 @@ const previewFor = (message) => {
   if (message.deletedAt) return "Message was deleted";
   if (message.type === "image") return "📷 Photo";
   if (message.type === "video") return "🎬 Video";
+  if (message.type === "audio") return "🎧 Audio";
   if (message.type === "document") {
     const name = message.attachments?.[0]?.name || "Document";
     return `📎 ${name}`;

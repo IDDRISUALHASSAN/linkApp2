@@ -31,9 +31,12 @@ const {
   revokeUserFromGroup,
 } = require("../services/groupSocketService");
 const {
-  getGroupUpload,
+  createGroupUploadMiddleware,
+  authorizeGroupAttachmentUpload,
   uploadGroupAttachment,
   uploadGroupPicture,
+  getGroupAttachmentDownload,
+  getGroupAttachmentPreview,
 } = require("../controllers/groupMediaController");
 
 const router = express.Router();
@@ -378,9 +381,40 @@ router.delete("/groups/:groupId", auth, groupWriteLimiter, requireGroupId, async
   }
 });
 
-router.post("/groups/:groupId/attachments", auth, invitationLimiter, requireGroupId, getGroupUpload().single("file"), uploadGroupAttachment);
+router.post(
+  "/groups/:groupId/attachments",
+  auth,
+  groupWriteLimiter,
+  requireGroupId,
+  authorizeGroupAttachmentUpload,
+  createGroupUploadMiddleware("file"),
+  uploadGroupAttachment,
+);
 
-router.post("/groups/:groupId/picture", auth, groupWriteLimiter, requireGroupId, getGroupUpload().single("file"), uploadGroupPicture);
+router.post(
+  "/groups/:groupId/picture",
+  auth,
+  groupWriteLimiter,
+  requireGroupId,
+  createGroupUploadMiddleware("file"),
+  uploadGroupPicture,
+);
+
+router.get(
+  "/groups/:groupId/messages/:messageId/attachments/:attachmentIndex/download",
+  auth,
+  groupLimiter,
+  requireGroupId,
+  getGroupAttachmentDownload,
+);
+
+router.get(
+  "/groups/:groupId/messages/:messageId/attachments/:attachmentIndex/preview",
+  auth,
+  groupLimiter,
+  requireGroupId,
+  getGroupAttachmentPreview,
+);
 
 router.get("/groups/:groupId/requests", auth, groupLimiter, requireGroupId, async (req, res) => {
   try {

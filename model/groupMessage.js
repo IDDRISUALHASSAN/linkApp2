@@ -18,7 +18,7 @@ const groupMessageSchema = new mongoose.Schema(
     text: { type: String, default: "", trim: true, maxlength: 10000 },
     type: {
       type: String,
-      enum: ["text", "image", "video", "document", "system"],
+      enum: ["text", "image", "video", "audio", "document", "system"],
       default: "text",
     },
     attachments: [

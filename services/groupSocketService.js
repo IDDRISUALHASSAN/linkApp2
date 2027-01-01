@@ -12,6 +12,8 @@ const { notifyGroupMessage } = require("./groupPushService");
 const MAX_HISTORY_LIMIT = 100;
 const activeSockets = new Map();
 const MAX_MESSAGE_LENGTH = 10000;
+const GROUP_ATTACHMENT_PREFIX = "linkapp/groups/";
+const ATTACHMENT_TYPES = new Set(["image", "video", "audio", "document"]);
 const ALLOWED_REACTIONS = ["❤️", "😂", "😮", "😢", "🙏"];
 const socketIdsByUser = new Map();
 
@@ -106,11 +108,30 @@ const sendGroupMessage = async (groupId, userId, payload = {}) => {
     throw serviceError(400, "Attachment data is invalid", "INVALID_ATTACHMENT");
   }
   const requestedType = typeof payload.type === "string" ? payload.type : attachments.length ? "media" : "text";
+  const firstAttachment = attachments[0];
   const type = attachments.length
-    ? (attachments[0].resourceType === "video" ? "video" : attachments[0].resourceType === "image" ? "image" : "document")
+    ? (firstAttachment.mimeType.startsWith("video/")
+      ? "video"
+      : firstAttachment.mimeType.startsWith("audio/")
+        ? "audio"
+        : firstAttachment.mimeType.startsWith("image/")
+          ? "image"
+          : "document")
     : "text";
-  if (!["text", "image", "video", "document"].includes(requestedType) && requestedType !== "media") {
-    throw serviceError(400, "Unsupported message type", "MESSAGE_TYPE_UNAVAILABLE");
+  if (!ATTACHMENT_TYPES.has(type) && type !== "text") {
+    throw serviceError(400, "Unsupported attachment type", "MESSAGE_TYPE_UNAVAILABLE");
+  }
+  if (requestedType !== "media" && requestedType !== type && !(requestedType === "text" && type === "text")) {
+    throw serviceError(400, "Message type does not match attachment", "MESSAGE_TYPE_UNAVAILABLE");
+  }
+  if (attachments.length) {
+    const expectedPrefix = `${GROUP_ATTACHMENT_PREFIX}${String(group._id)}/`;
+    const hasExternalAttachment = attachments.some(
+      (attachment) => !attachment.publicId.startsWith(expectedPrefix),
+    );
+    if (hasExternalAttachment) {
+      throw serviceError(403, "Attachment does not belong to this group", "ATTACHMENT_FORBIDDEN");
+    }
   }
   if (!text && !attachments.length) {
     throw serviceError(400, "Message text or an attachment is required", "TEXT_REQUIRED");

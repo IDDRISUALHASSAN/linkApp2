@@ -6,6 +6,7 @@ const GroupMember = require("../model/groupMember");
 const GroupMessage = require("../model/groupMessage");
 const GroupInvitation = require("../model/groupInvitation");
 const GroupJoinRequest = require("../model/groupJoinRequest");
+const { AUDIO_MIME, DOCUMENT_MIME, IMAGE_MIME, VIDEO_MIME } = require("../controllers/groupMediaController");
 const {
   GroupServiceError,
   ROLE_RANK,
@@ -74,6 +75,14 @@ test("group message schema requires group, sender, and idempotency client ID", (
   assert.ok(error.errors.group);
   assert.ok(error.errors.sender);
   assert.ok(error.errors.clientId);
+});
+
+test("group media allowlists cover private-chat-compatible media families", () => {
+  assert.ok(IMAGE_MIME.includes("image/jpeg"));
+  assert.ok(VIDEO_MIME.includes("video/mp4"));
+  assert.ok(AUDIO_MIME.includes("audio/mpeg"));
+  assert.ok(DOCUMENT_MIME.includes("application/pdf"));
+  assert.ok(GroupMessage.schema.path("type").enumValues.includes("audio"));
 });
 
 test("invitation tokens are stored as one-way SHA-256 hashes", () => {
