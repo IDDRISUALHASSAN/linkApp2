@@ -14,6 +14,12 @@ const messageSchema = new mongoose.Schema(
     fileType: { type: String },
     fileName: { type: String },
     fileSize: { type: Number },
+    messageType: {
+      type: String,
+      enum: ["text", "file", "audio"],
+      default: "text",
+    },
+    audioDuration: { type: Number, default: null }, // seconds
     cloudinaryPublicId: { type: String },
     cloudinaryResourceType: { type: String },
     likes: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],

@@ -580,6 +580,24 @@ router.delete("/messages/:id", authMiddleware, async (req, res) => {
     if (message.from !== user.PhoneNumber && message.to !== user.PhoneNumber) {
       return res.status(403).json({ success: false, message: "Unauthorized" });
     }
+
+    // Remove the backing Cloudinary asset (if any) so deleted messages no
+    // longer consume storage or stay reachable. Uploaded files live under the
+    // "image"/"video"/"raw" resource types; voice notes use "video".
+    if (message.cloudinaryPublicId) {
+      try {
+        await cloudinary.uploader.destroy(message.cloudinaryPublicId, {
+          resource_type: message.cloudinaryResourceType || "image",
+        });
+      } catch (cloudinaryError) {
+        // Never block the delete when the asset is already gone / unreachable.
+        console.error(
+          "Cloudinary asset deletion failed:",
+          cloudinaryError?.message || cloudinaryError,
+        );
+      }
+    }
+
     await Message.findByIdAndDelete(messageId);
     const io = req.app.get("io");
     io?.to(`user:${message.from}`).emit("messageDeleted", String(message._id));
@@ -611,7 +629,15 @@ router.get("/conversations/:phone", async (req, res) => {
       {
         $group: {
           _id: "$other",
-          lastMessage: { $first: "$text" },
+          lastMessage: {
+            $first: {
+              $cond: [
+                { $eq: ["$messageType", "audio"] },
+                "🎤 Voice message",
+                "$text",
+              ],
+            },
+          },
           lastMessageHasFile: {
             $first: {
               $ne: [{ $ifNull: ["$fileUrl", ""] }, ""],
@@ -1053,6 +1079,283 @@ router.post(
       res.status(500).json({
         success: false,
         message: err.message || "Server error while uploading file",
+      });
+    }
+  },
+);
+
+// ðŸŽ¤ Send Voice Message (Uploads audio to Cloudinary)
+const AUDIO_MIME_TYPES = [
+  "audio/mp4", // m4a recorded by expo-audio
+  "audio/aac",
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/wav",
+  "audio/x-wav",
+  "audio/wave",
+  "audio/ogg",
+  "audio/webm",
+  "audio/x-m4a",
+  "audio/m4a",
+];
+const AUDIO_MAX_BYTES = 15 * 1024 * 1024; // 15MB (~5min of m4a at high quality)
+const MAX_AUDIO_DURATION_SECONDS = 300;
+
+// Multer disk storage dedicated to voice notes — same uploads/ folder pattern
+// as send-file, with audio-only filtering and a tighter size limit.
+const audioStorage = multer.diskStorage({
+  destination: (req, file, cb) => cb(null, uploadDir),
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname) || ".m4a";
+    const uniqueName = `voice-${Date.now()}-${Math.round(Math.random() * 1e9)}${ext}`;
+    cb(null, uniqueName);
+  },
+});
+
+const uploadAudio = multer({
+  storage: audioStorage,
+  limits: { fileSize: AUDIO_MAX_BYTES, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const mimetype = (file.mimetype || "").toLowerCase();
+    if (AUDIO_MIME_TYPES.includes(mimetype)) return cb(null, true);
+    // Some Android builds report audio recordings as octet-stream; fall back to
+    // the file extension before rejecting.
+    const ext = path.extname(file.originalname || "").toLowerCase();
+    if (
+      mimetype === "application/octet-stream" &&
+      [".m4a", ".aac", ".mp3", ".wav", ".mp4", ".3gp", ".ogg", ".webm"].includes(ext)
+    ) {
+      return cb(null, true);
+    }
+    cb(new Error("Unsupported audio type"));
+  },
+});
+
+const parseAudioUpload = (req, res, next) => {
+  uploadAudio.single("file")(req, res, (error) => {
+    if (!error) return next();
+    const status = error.code === "LIMIT_FILE_SIZE" ? 413 : 415;
+    return res.status(status).json({
+      success: false,
+      message:
+        error.code === "LIMIT_FILE_SIZE"
+          ? "Voice message is too large"
+          : error.message || "Unsupported audio type",
+    });
+  });
+};
+
+router.post(
+  "/messages/send-audio",
+  authMiddleware,
+  rateLimit(60 * 1000, 30),
+  parseAudioUpload,
+  async (req, res) => {
+    try {
+      const { to: rawTo, clientId, duration } = req.body;
+      const io = req.app.get("io");
+      const cleanupUpload = () => {
+        if (req.file?.path && fs.existsSync(req.file.path)) {
+          fs.unlinkSync(req.file.path);
+        }
+      };
+
+      if (!rawTo) {
+        cleanupUpload();
+        return res
+          .status(400)
+          .json({ success: false, message: "Receiver required" });
+      }
+
+      if (!req.file) {
+        return res
+          .status(400)
+          .json({ success: false, message: "Audio file is required" });
+      }
+
+      // Clamp the client-provided duration to a sane range.
+      const parsedDuration = Number(duration);
+      const audioDuration =
+        Number.isFinite(parsedDuration) && parsedDuration > 0
+          ? Math.min(Math.round(parsedDuration * 10) / 10, MAX_AUDIO_DURATION_SECONDS)
+          : null;
+
+      // req.userId comes from authMiddleware — the sender identity is never
+      // taken from the request body, so a user cannot send as someone else.
+      const senderUser = await User.findById(req.userId)
+        .select("PhoneNumber _id blockedUsers name username")
+        .lean();
+      const to = normalizePhoneNumber(rawTo);
+      if (!senderUser || !to) {
+        cleanupUpload();
+        return res
+          .status(400)
+          .json({ success: false, message: "A valid receiver is required" });
+      }
+      const from = normalizePhoneNumber(senderUser.PhoneNumber);
+      const receiverUser = await findUserByPhoneNumber(
+        User,
+        to,
+        "_id blockedUsers messagePermission",
+      );
+      if (!receiverUser) {
+        cleanupUpload();
+        return res
+          .status(404)
+          .json({ success: false, message: "Recipient was not found" });
+      }
+
+      // Idempotency: same clientId from the same sender returns the saved copy.
+      if (clientId) {
+        const existing = await Message.findOne({ from, clientId }).lean();
+        if (existing) {
+          cleanupUpload();
+          return res.json({ success: true, message: existing, duplicate: true });
+        }
+      }
+
+      if (senderUser && receiverUser) {
+        const blocked =
+          (senderUser.blockedUsers || []).some((id) => String(id) === String(receiverUser._id)) ||
+          (receiverUser.blockedUsers || []).some((id) => String(id) === String(senderUser._id));
+        if (blocked) {
+          cleanupUpload();
+          return res.status(403).json({ success: false, message: "Not allowed" });
+        }
+        const perm = receiverUser.messagePermission || "everyone";
+        if (perm === "none") {
+          cleanupUpload();
+          return res.status(403).json({ success: false, message: "Not allowed" });
+        }
+        if (perm === "followers") {
+          const hasHistory = await Message.exists({
+            $or: [
+              { from, to },
+              { from: to, to: from },
+            ],
+          });
+          if (!hasHistory) {
+            const Follow = require("../model/follow");
+            const follows = await Follow.findOne({
+              follower: senderUser._id,
+              following: receiverUser._id,
+            }).lean();
+            if (!follows) {
+              cleanupUpload();
+              return res.status(403).json({ success: false, message: "Not allowed" });
+            }
+          }
+        }
+      }
+
+      // Audio lives under Cloudinary's "video" resource type (audio files are
+      // served through the video pipeline).
+      const uploadResult = await cloudinary.uploader.upload(req.file.path, {
+        folder: "user_uploads/voice_notes",
+        resource_type: "video",
+        access_mode: "public",
+        type: "upload",
+      });
+
+      cleanupUpload();
+
+      const newMessage = new Message({
+        from,
+        to,
+        text: "",
+        clientId: clientId || undefined,
+        messageType: "audio",
+        fileUrl: uploadResult.secure_url,
+        fileType: req.file.mimetype,
+        fileName: req.file.originalname,
+        fileSize: req.file.size,
+        audioDuration,
+        cloudinaryPublicId: uploadResult.public_id,
+        cloudinaryResourceType: "video",
+      });
+
+      await newMessage.save();
+      console.log(`[Audio] Saved voice message from ${from} to ${to}`);
+
+      const onlineUsers = req.app.get("onlineUsers");
+      const appStateMap = req.app.get("appState");
+      const activeChats = req.app.get("activeChats");
+
+      if (onlineUsers && onlineUsers[to]) {
+        const deliveredAt = new Date();
+        newMessage.status = "delivered";
+        newMessage.deliveredAt = deliveredAt;
+        await newMessage.save();
+        io.to(onlineUsers[to]).emit("message", newMessage);
+        io.to(onlineUsers[to]).emit("notification", {
+          from,
+          message: "Sent you a voice message",
+          time: Date.now(),
+        });
+        console.log(`[Audio] Socket delivered to ${to}`);
+      } else {
+        console.log(`[Audio] ${to} has no active socket`);
+      }
+
+      const recipientIsViewingChat =
+        appStateMap &&
+        activeChats &&
+        appStateMap[to] === "active" &&
+        activeChats[to] === from;
+
+      if (!recipientIsViewingChat) {
+        try {
+          const receiver = await findUserByPhoneNumber(
+            User,
+            to,
+            "_id expoPushToken expoPushTokens notificationPrefs",
+          );
+          const prefs = receiver?.notificationPrefs || {};
+          if (prefs.all === false || prefs.messages === false) {
+            console.log(`[Audio] Push disabled by preferences for ${to}`);
+          } else if (receiver?._id) {
+            const senderName =
+              senderUser.name || senderUser.username || from;
+            const pushResult = await sendPushToUser(
+              receiver._id,
+              senderName,
+              "Sent you a voice message",
+              { type: "audio_message", from, to, senderId: String(senderUser._id) },
+            );
+            console.log(
+              `[Audio] Push result for ${to}:`,
+              pushResult ? pushResult.delivery : "no_push_token",
+            );
+          } else {
+            console.log(`[Audio] No push token stored for ${to} — push skipped`);
+          }
+        } catch (pushError) {
+          console.error(`[Audio] Push failed for ${to}:`, pushError.message || pushError);
+        }
+      } else {
+        console.log(
+          `[Audio] ${to} is actively viewing this chat — skipping push`,
+        );
+      }
+
+      const serializedMessage = newMessage.toObject();
+      const senderSocketId = onlineUsers?.[from];
+      if (senderSocketId) {
+        io?.to(senderSocketId).emit("messageSent", serializedMessage);
+      }
+
+      return res.json({
+        success: true,
+        message: serializedMessage,
+      });
+    } catch (err) {
+      if (req.file?.path && fs.existsSync(req.file.path)) {
+        fs.unlinkSync(req.file.path);
+      }
+      console.error("send-audio error:", err);
+      res.status(500).json({
+        success: false,
+        message: err.message || "Server error while uploading voice message",
       });
     }
   },
