@@ -22,6 +22,7 @@ const commentRouter = require("./routes/commentRouter");
 const settingsRouter = require("./routes/settingsRouter");
 const groupRouter = require("./routes/groupRouter");
 const adminRouter = require("./routes/adminRouter");
+const adminOpsRouter = require("./routes/adminOpsRouter");
 const reportRouter = require("./routes/reportRouter");
 const { router: inquiryRouter, startInquiryCleanup } = require("./routes/inquiryRouter");
 const Message = require("./model/message");
@@ -65,6 +66,7 @@ app.use("/", notificationRouter);
 app.use("/", settingsRouter);
 app.use("/", groupRouter);
 app.use("/", adminRouter);
+app.use("/", adminOpsRouter);
 app.use("/", reportRouter);
 app.use("/", inquiryRouter);
 
@@ -218,7 +220,7 @@ io.on("connection", (socket) => {
 
     try {
       const [sender, receiver] = await Promise.all([
-        findUserByPhoneNumber(User, from, "_id blockedUsers"),
+        findUserByPhoneNumber(User, from, "_id blockedUsers status suspendedUntil"),
         findUserByPhoneNumber(
           User,
           to,
@@ -227,6 +229,17 @@ io.on("connection", (socket) => {
       ]);
       if (!sender || !receiver) {
         emitMessageError("Recipient was not found");
+        return;
+      }
+      // Enforcement: suspended/banned accounts can never send messages,
+      // even with a socket that was opened before the action.
+      const senderSuspended =
+        sender.status === "suspended" &&
+        sender.suspendedUntil &&
+        new Date() < sender.suspendedUntil;
+      if (sender.status === "banned" || senderSuspended) {
+        emitMessageError("Your account is restricted. Contact support.");
+        socket.disconnect(true);
         return;
       }
       const blocked =

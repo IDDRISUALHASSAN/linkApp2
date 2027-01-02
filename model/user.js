@@ -56,11 +56,34 @@ const userSchema = new mongoose.Schema(
     },
     blockedUsers: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
     // Admin / moderation
+    // platform-level roles only; group admins are stored in GroupMember, never here.
     role: {
       type: String,
       enum: ["user", "moderator", "admin"],
       default: "user",
     },
+    adminRole: {
+      type: String,
+      enum: ["super_admin", "moderator", "support_admin", null],
+      default: null,
+      index: true,
+    },
+    // Granular platform-admin permissions. Super Admin implicitly holds all.
+    adminPermissions: {
+      type: [String],
+      default: [],
+    },
+    adminDeactivated: { type: Boolean, default: false },
+    lastLoginAt: { type: Date, default: null },
+    loginHistory: [
+      {
+        _id: false,
+        at: { type: Date, default: Date.now },
+        ip: { type: String, default: "" },
+        userAgent: { type: String, default: "" },
+        success: { type: Boolean, default: true },
+      },
+    ],
     status: {
       type: String,
       enum: ["active", "suspended", "banned"],

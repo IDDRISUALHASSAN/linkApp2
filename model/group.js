@@ -43,10 +43,12 @@ const groupSchema = new mongoose.Schema(
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     status: {
       type: String,
-      enum: ["active", "closed", "deleted"],
+      enum: ["active", "closed", "deleted", "suspended"],
       default: "active",
       index: true,
     },
+    statusReason: { type: String, default: "", maxlength: 500 },
+    suspendedUntil: { type: Date, default: null },
     settings: { type: groupSettingsSchema, default: () => ({}) },
     memberCount: { type: Number, default: 1, min: 0 },
     lastMessage: {

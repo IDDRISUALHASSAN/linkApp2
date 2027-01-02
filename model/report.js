@@ -5,7 +5,7 @@ const reportSchema = new mongoose.Schema(
     reporter: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     targetType: {
       type: String,
-      enum: ["video", "comment", "user", "inquiry_message"],
+      enum: ["video", "comment", "user", "inquiry_message", "group", "group_message"],
       required: true,
     },
     targetId: { type: String, required: true },
@@ -18,6 +18,24 @@ const reportSchema = new mongoose.Schema(
       default: "open",
     },
     handledBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    assignedTo: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+    assignedAt: { type: Date, default: null },
+    escalated: { type: Boolean, default: false },
+    escalatedAt: { type: Date, default: null },
+    priority: {
+      type: String,
+      enum: ["low", "normal", "high"],
+      default: "normal",
+    },
+    // Internal moderation notes — never exposed to end users.
+    notes: [
+      {
+        _id: false,
+        admin: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
+        text: { type: String, required: true, trim: true, maxlength: 2000 },
+        at: { type: Date, default: Date.now },
+      },
+    ],
     resolution: { type: String, default: "" },
     resolvedAt: { type: Date, default: null },
   },

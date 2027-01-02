@@ -5,6 +5,8 @@ const User = require("../model/user");
 const Video = require("../model/video");
 const Comment = require("../model/comment");
 const Report = require("../model/report");
+const Group = require("../model/group");
+const GroupMessage = require("../model/groupMessage");
 
 const router = express.Router();
 
@@ -14,7 +16,7 @@ const reportLimiter = createRateLimiter(15 * 60 * 1000, 20); // 20 reports/15min
 router.post("/reports", authMiddleware, reportLimiter, async (req, res) => {
   try {
     const { targetType, targetId, reason, details } = req.body;
-    if (!["video", "comment", "user", "inquiry_message"].includes(targetType))
+    if (!["video", "comment", "user", "inquiry_message", "group", "group_message"].includes(targetType))
       return res.status(400).json({ success: false, message: "Invalid targetType" });
     if (!targetId || !reason)
       return res.status(400).json({ success: false, message: "targetId and reason required" });
@@ -33,6 +35,12 @@ router.post("/reports", authMiddleware, reportLimiter, async (req, res) => {
     } else if (targetType === "inquiry_message") {
       // store copy of reported message text and ids
       snapshot = { messageId: targetId, text: details || "" };
+    } else if (targetType === "group") {
+      const g = await Group.findById(targetId).select("name description owner status").lean();
+      if (g) snapshot = { name: g.name, description: g.description, groupId: String(g._id), ownerId: String(g.owner), status: g.status };
+    } else if (targetType === "group_message") {
+      const gm = await GroupMessage.findById(targetId).select("group sender text type").lean();
+      if (gm) snapshot = { groupId: String(gm.group), senderId: String(gm.sender), text: gm.text || "", type: gm.type };
     }
     const report = await Report.create({ reporter: req.userId, targetType, targetId, reason, details, snapshot });
     res.status(201).json({ success: true, data: report });

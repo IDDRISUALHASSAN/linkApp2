@@ -13,6 +13,12 @@ const AuditLog = require("../model/auditLog");
 const { sendPushNotification, collectExpoPushTokens } = require("../services/push");
 const { isFirebaseConfigured } = require("../config/firebaseAdmin");
 const { sendSmsOtp, verifyOtp, generateOtp } = require("../services/mnotifyOtp");
+const {
+  isAdminRole,
+  resolveAdminRole,
+  resolvePermissions,
+  requirePermission,
+} = require("../middleware/permission");
 const router = express.Router();
 
 // Admin 2FA: request OTP
@@ -118,29 +124,60 @@ router.use((req, res, next) => {
     req.userId = decoded.id;
     req.adminToken = true;
     // load role
-    User.findById(decoded.id).select("role status").lean().then((u) => {
-      if (!u || (u.status !== "active")) return res.status(403).json({ success: false, message: "Account not active" });
-      if (!["admin", "moderator"].includes(u.role)) return res.status(403).json({ success: false, message: "Forbidden" });
+  User.findById(decoded.id)
+    .select(
+      "role status adminRole adminPermissions adminDeactivated suspendedUntil",
+    )
+    .lean()
+    .then((u) => {
+      if (!u || u.status !== "active")
+        return res.status(403).json({ success: false, message: "Account not active" });
+      if (u.adminDeactivated)
+        return res.status(403).json({ success: false, message: "Administrator account deactivated" });
+      if (!isAdminRole(u)) return res.status(403).json({ success: false, message: "Forbidden" });
       req.userRole = u.role;
+      req.adminRole = resolveAdminRole(u);
+      req.adminPermissions = resolvePermissions(u);
+      req.adminUser = u;
       next();
-    }).catch(() => res.status(401).json({ success: false, message: "Invalid token" }));
+    })
+    .catch(() => res.status(401).json({ success: false, message: "Invalid token" }));
   } catch (err) {
     return res.status(401).json({ success: false, message: "Invalid or expired admin token" });
   }
 });
 router.use(adminLimiter);
 
+// Helper: force-disconnect a user's active Socket.IO connections after a
+// suspension or ban so HTTP and realtime state stay consistent.
+const disconnectUserSockets = (req, targetUser) => {
+  try {
+    const io = req.app?.get?.("io") || global.__io;
+    if (!io || !targetUser) return;
+    const phoneNumber = targetUser.PhoneNumber;
+    if (!phoneNumber) return;
+    for (const [, socket] of io.of("/").sockets) {
+      if (socket.data?.phoneNumber === phoneNumber) {
+        socket.emit("sessionEnded", { reason: targetUser.status });
+        socket.disconnect(true);
+      }
+    }
+  } catch (e) {
+    console.error("Socket disconnect failed:", e.message);
+  }
+};
+
 // Helper: write audit log
-const audit = async (req, action, targetType, targetId, reason = "") => {
+const audit = async (req, action, targetType, targetId, reason = "", extra = {}) => {
   try {
     await AuditLog.create({
-      admin: req.userId,
+      admin: (extra && extra.adminId) || req.userId,
       action,
       targetType,
       targetId: String(targetId),
       reason,
-      ip: req.ip || req.headers["x-forwarded-for"] || "",
-      userAgent: req.headers["user-agent"] || "",
+      ip: req.ip || req.headers?.["x-forwarded-for"] || "",
+      userAgent: req.headers?.["user-agent"] || "",
     });
   } catch (e) {
     console.error("Audit log failed:", e.message);
@@ -162,7 +199,7 @@ const notifyUser = async (userId, title, body) => {
 };
 
 // GET /admin/stats
-router.get("/admin/stats", async (req, res) => {
+router.get("/admin/stats", requirePermission(["analytics.view", "users.view"]), async (req, res) => {
   try {
     const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
     const [users, videos, comments, reports, newUsers, newUploads, newReports] = await Promise.all([
@@ -202,7 +239,7 @@ router.get("/admin/stats", async (req, res) => {
 });
 
 // GET /admin/reports
-router.get("/admin/reports", async (req, res) => {
+router.get("/admin/reports", requirePermission("reports.view"), async (req, res) => {
   try {
     const { status, type } = req.query;
     const cursor = req.query.cursor;
@@ -222,7 +259,7 @@ router.get("/admin/reports", async (req, res) => {
 });
 
 // GET /admin/reports/:id
-router.get("/admin/reports/:id", async (req, res) => {
+router.get("/admin/reports/:id", requirePermission("reports.view"), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id))
       return res.status(400).json({ success: false, message: "Invalid id" });
@@ -235,7 +272,7 @@ router.get("/admin/reports/:id", async (req, res) => {
 });
 
 // POST /admin/reports/:id/resolve
-router.post("/admin/reports/:id/resolve", async (req, res) => {
+router.post("/admin/reports/:id/resolve", requirePermission("reports.resolve"), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id))
       return res.status(400).json({ success: false, message: "Invalid id" });
@@ -286,7 +323,7 @@ router.post("/admin/reports/:id/resolve", async (req, res) => {
 });
 
 // GET /admin/users
-router.get("/admin/users", async (req, res) => {
+router.get("/admin/users", requirePermission("users.view"), async (req, res) => {
   try {
     const { search, status } = req.query;
     const cursor = req.query.cursor;
@@ -310,7 +347,7 @@ router.get("/admin/users", async (req, res) => {
 });
 
 // GET /admin/users/:id
-router.get("/admin/users/:id", async (req, res) => {
+router.get("/admin/users/:id", requirePermission("users.view"), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id))
       return res.status(400).json({ success: false, message: "Invalid id" });
@@ -325,7 +362,7 @@ router.get("/admin/users/:id", async (req, res) => {
 });
 
 // POST /admin/users/:id/suspend
-router.post("/admin/users/:id/suspend", async (req, res) => {
+router.post("/admin/users/:id/suspend", requirePermission("users.suspend"), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id))
       return res.status(400).json({ success: false, message: "Invalid id" });
@@ -336,10 +373,13 @@ router.post("/admin/users/:id/suspend", async (req, res) => {
     if (!target) return res.status(404).json({ success: false, message: "User not found" });
     if (target.role === "admin" && req.userRole !== "admin")
       return res.status(403).json({ success: false, message: "Cannot suspend admin" });
+    if ((target.adminRole === "super_admin" || target.role === "admin") && req.adminRole !== "super_admin")
+      return res.status(403).json({ success: false, message: "Only a Super Admin can suspend an administrator account" });
     target.status = "suspended";
     target.suspendedUntil = new Date(Date.now() + (days || 7) * 86400000);
     target.statusReason = reason || "";
     await target.save();
+    disconnectUserSockets(req, target);
     await notifyUser(target._id, "Account suspended", reason || "Your account has been suspended");
     await audit(req, "user_suspend", "user", target._id, reason);
     res.json({ success: true, data: { status: target.status, suspendedUntil: target.suspendedUntil } });
@@ -349,7 +389,7 @@ router.post("/admin/users/:id/suspend", async (req, res) => {
 });
 
 // POST /admin/users/:id/ban
-router.post("/admin/users/:id/ban", async (req, res) => {
+router.post("/admin/users/:id/ban", requirePermission("users.ban"), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id))
       return res.status(400).json({ success: false, message: "Invalid id" });
@@ -360,15 +400,22 @@ router.post("/admin/users/:id/ban", async (req, res) => {
     if (!target) return res.status(404).json({ success: false, message: "User not found" });
     if (target.role === "admin")
       return res.status(403).json({ success: false, message: "Cannot ban admin" });
+    if (target.adminRole === "super_admin" && req.adminRole !== "super_admin")
+      return res.status(403).json({ success: false, message: "Only a Super Admin can ban an administrator account" });
     // Last admin check
-    if (target.role === "admin") {
-      const adminCount = await User.countDocuments({ role: "admin", status: { $ne: "banned" } });
-      if (adminCount <= 1) return res.status(403).json({ success: false, message: "Cannot ban last admin" });
+    if (target.role === "admin" || target.adminRole === "super_admin") {
+      const adminCount = await User.countDocuments({
+        $or: [{ role: "admin", adminRole: "super_admin" }],
+        status: { $ne: "banned" },
+        _id: { $ne: target._id },
+      });
+      if (adminCount <= 0) return res.status(403).json({ success: false, message: "Cannot ban the last Super Admin" });
     }
     target.status = "banned";
     target.statusReason = reason || "";
     target.tokenVersion = (target.tokenVersion || 0) + 1;
     await target.save();
+    disconnectUserSockets(req, target);
     await notifyUser(target._id, "Account banned", reason || "Your account has been banned");
     await audit(req, "user_ban", "user", target._id, reason);
     res.json({ success: true, data: { status: target.status } });
@@ -384,6 +431,9 @@ router.post("/admin/users/:id/restore", async (req, res) => {
       return res.status(400).json({ success: false, message: "Invalid id" });
     const target = await User.findById(req.params.id);
     if (!target) return res.status(404).json({ success: false, message: "User not found" });
+    // Never allow demoting/suspending the last super admin
+    if ((target.adminRole === "super_admin" || target.role === "admin") && req.adminRole !== "super_admin")
+      return res.status(403).json({ success: false, message: "Only a Super Admin can modify an administrator account" });
     target.status = "active";
     target.suspendedUntil = null;
     target.statusReason = "";
@@ -404,6 +454,7 @@ router.post("/admin/users/:id/force-logout", async (req, res) => {
     if (!target) return res.status(404).json({ success: false, message: "User not found" });
     target.tokenVersion = (target.tokenVersion || 0) + 1;
     await target.save();
+    disconnectUserSockets(req, target);
     await audit(req, "user_force_logout", "user", target._id, req.body?.reason || "");
     res.json({ success: true, message: "User logged out" });
   } catch (err) {
@@ -412,7 +463,7 @@ router.post("/admin/users/:id/force-logout", async (req, res) => {
 });
 
 // POST /admin/users/:id/role (admin only)
-router.post("/admin/users/:id/role", requireRole("admin"), async (req, res) => {
+router.post("/admin/users/:id/role", requirePermission("users.role"), requireRole("admin"), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id))
       return res.status(400).json({ success: false, message: "Invalid id" });
@@ -458,7 +509,7 @@ router.get("/admin/videos", async (req, res) => {
 });
 
 // DELETE /admin/videos/:id (soft delete)
-router.delete("/admin/videos/:id", async (req, res) => {
+router.delete("/admin/videos/:id", requirePermission("content.moderate"), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id))
       return res.status(400).json({ success: false, message: "Invalid id" });
@@ -481,7 +532,7 @@ router.delete("/admin/videos/:id", async (req, res) => {
 });
 
 // DELETE /admin/comments/:id (soft delete)
-router.delete("/admin/comments/:id", async (req, res) => {
+router.delete("/admin/comments/:id", requirePermission("content.moderate"), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id))
       return res.status(400).json({ success: false, message: "Invalid id" });
@@ -500,7 +551,7 @@ router.delete("/admin/comments/:id", async (req, res) => {
 });
 
 // POST /admin/broadcast (admin only)
-router.post("/admin/broadcast", requireRole("admin"), async (req, res) => {
+router.post("/admin/broadcast", requirePermission("announcements.manage"), requireRole("admin"), async (req, res) => {
   try {
     const { title, body, confirm } = req.body;
     if (confirm !== true) return res.status(400).json({ success: false, message: "confirm flag required" });
@@ -527,7 +578,7 @@ router.post("/admin/broadcast", requireRole("admin"), async (req, res) => {
 });
 
 // GET /admin/audit
-router.get("/admin/audit", async (req, res) => {
+router.get("/admin/audit", requirePermission("audit_logs.view"), async (req, res) => {
   try {
     const cursor = req.query.cursor;
     const limit = 50;
@@ -572,8 +623,27 @@ router.post("/admin/login", async (req, res) => {
     }
     const isMatch = await bcrypt.compare(password, user.password);
     if (!isMatch) {
+      await User.findByIdAndUpdate(user._id, {
+        $push: {
+          loginHistory: {
+            $each: [{ at: new Date(), ip: req.ip || "", userAgent: req.headers["user-agent"] || "", success: false }],
+            $slice: -20,
+          },
+        },
+      });
+      await audit(req, "admin_login_failed", "user", user._id, "Invalid password", { adminId: user._id });
       return res.status(400).json({ success: false, message: "Invalid credentials" });
     }
+    await User.findByIdAndUpdate(user._id, {
+      $set: { lastLoginAt: new Date() },
+      $push: {
+        loginHistory: {
+          $each: [{ at: new Date(), ip: req.ip || "", userAgent: req.headers["user-agent"] || "", success: true }],
+          $slice: -20,
+        },
+      },
+    });
+    await audit(req, "admin_login", "user", user._id, "", { adminId: user._id });
     const token = jwt.sign(
       { id: user._id, tokenVersion: user.tokenVersion, role: user.role },
       process.env.JWT_SECRET,
